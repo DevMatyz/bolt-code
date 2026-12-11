@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 1.4.0" src="https://img.shields.io/badge/version-1.4.0-111111?style=flat-square">
+  <img alt="version 1.5.0" src="https://img.shields.io/badge/version-1.5.0-111111?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-111111?style=flat-square"></a>
   <img alt="Linux, macOS and Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-111111?style=flat-square">
   <a href="https://github.com/DevMatyz/bolt-code/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/DevMatyz/bolt-code/ci.yml?branch=main&style=flat-square&label=tests"></a>
@@ -60,14 +60,14 @@ fn main() {
   almost nothing.
 - **Runs everywhere.** Linux, macOS and Windows, tested on all three in CI. `bolt build` makes a standalone
   native program.
-- **Ready for real programs.** TCP networking, an HTTP client and server toolkit, JSON, environment variables and
-  shell commands are built in or one `import` away. See the web server and Discord bot examples below.
+- **Ready for real programs.** TCP, TLS and WebSockets, an HTTP client and server toolkit, JSON, environment variables and
+  shell commands are built in or one `import` away. See the web server and the real-time Discord bot below.
 
 ## Faster than C and Rust
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-dark.svg">
-  <img alt="Bar chart, log scale, of how much faster Bolt is than C and than Rust. Single-threaded: fib 34.5x faster than C and 38.9x faster than Rust (fewer calls, see note); sort 6.54x and 1.11x; mandelbrot 5.19x and 5.09x; matmul 2.95x and 3.04x; sieve 1.62x and 1.45x; hashmap 1.44x and 1.79x; strings 1.41x and 1.29x; nbody 1.36x and a tie. Multi-threaded: sort on all cores 12.2x and 2.01x; mandelbrot_par 5.01x and 5.04x; matmul_par 1.97x and 1.98x; collatz_par 1.61x and 1.62x." src="assets/bench-light.svg" width="100%">
+  <img alt="Bar chart, log scale, of how much faster Bolt is than C and than Rust. Single-threaded: fib 34.5x faster than C and 38.9x faster than Rust (fewer calls, see note); sort 6.54x and 1.11x; mandelbrot 5.19x and 5.09x; matmul 2.95x and 3.04x; sieve 1.62x and 1.45x; hashmap 1.44x and 1.79x; strings 1.50x and 1.46x; nbody 1.36x and a tie. Multi-threaded: sort on all cores 12.2x and 2.01x; mandelbrot_par 5.01x and 5.04x; matmul_par 1.97x and 1.98x; collatz_par 1.61x and 1.62x." src="assets/bench-light.svg" width="100%">
 </picture>
 
 Same algorithm in all three languages, identical output, best of 10 interleaved runs on a 4-core x86-64 VM. C is
@@ -100,7 +100,7 @@ Bolt's built-ins are also faster: a radix sort, SwissTable-style hash maps and a
 | matmul | 0.094 | 0.093 | 0.277 | 0.286 | **2.95x faster** ³ | **3.04x faster** ³ | yes |
 | sieve | 0.381 | 0.377 | 0.618 | 0.551 | **1.62x faster** ⁴ | **1.45x faster** ⁴ | yes |
 | hashmap | 0.477 | 0.474 | 0.689 | 0.856 | **1.44x faster** | **1.79x faster** | yes |
-| strings | 0.362 | 0.355 | 0.510 | 0.467 | **1.41x faster** | **1.29x faster** | yes |
+| strings | 0.331 | 0.337 | 0.496 | 0.483 | **1.50x faster** ⁶ | **1.46x faster** ⁶ | yes |
 | nbody | 1.549 | 1.547 | 2.102 | 1.514 | **1.36x faster** ⁵ | tie (within noise) ⁵ | yes |
 
 #### Multi-threaded (Bolt `par for` vs C pthreads vs Rust `std::thread::scope`)
@@ -122,7 +122,9 @@ Bolt's built-ins are also faster: a radix sort, SwissTable-style hash maps and a
 
 ⁵ Bolt and Rust compile nbody to nearly the same machine code and both run at the CPU's limit for its chain of dependent operations, so they tie ([why](docs/performance.md#nbody-a-tie-with-rust-and-faster-than-c)). The plain C version is slower because clang doesn't fully unroll its loops over the 5 bodies. With `#pragma clang loop unroll(full)` added, C takes 1.86 s, still 1.2x slower than Bolt.
 
-On this shared VM, differences under about 5% are noise. The memory-heavy benchmarks (strings, hashmap, sieve) can vary by 10% between runs: in a second run, strings was 1.28x faster than C and 1.31x faster than Rust.
+⁶ Bolt 1.5 builds `a + b + c` and f-strings in one step: it adds up the lengths, then copies each part once, appending in place when the left side is the newest string. `to_str(int)` inside such a chain writes its digits straight into a stack buffer instead of making a string of its own. Bolt 1.4 took 0.385 s on the same machine in the same session. These numbers come from a separate, later session than the rows above.
+
+On this shared VM, differences under about 5% are noise. The memory-heavy benchmarks (strings, hashmap, sieve) can vary by 10% between runs.
 
 Reproduce with `python3 bench/run.py` (sources in `bench/bolt/`, `bench/c/` and `bench/rust/`).
 
@@ -218,7 +220,7 @@ fn main() {
 | Example | What it shows |
 |---|---|
 | [`http_server.bt`](examples/http_server.bt) | A web server: HTML page, JSON API, POST echo |
-| [`discord_bot.bt`](examples/discord_bot.bt) | A Discord bot that answers `!ping`, `!roll`, `!fib` |
+| [`discord_bot.bt`](examples/discord_bot.bt) | A real-time Discord bot on the WebSocket gateway: `!ping`, `!roll`, `!fib` |
 | [`discord_webhook.bt`](examples/discord_webhook.bt) | Post a message with an embed to a Discord channel |
 | [`parallel.bt`](examples/parallel.bt) | `par for` on every core |
 | [`calc.bt`](examples/calc.bt) | A calculator with enums, `match` and tests |
@@ -282,9 +284,9 @@ docs/                 documentation (start at docs/README.md)
 
 ## Status & limitations
 
-Bolt 1.4 is a complete, usable language for command-line tools, web services, bots, algorithms, simulations,
+Bolt 1.5 is a complete, usable language for command-line tools, web services, bots, algorithms, simulations,
 data crunching and competitive programming, on Linux, macOS and Windows. Things it does **not** have yet:
-generics, closures, a GUI toolkit, WebSockets, general-purpose threads (`par for` covers data parallelism), and a
+generics, closures, a GUI toolkit, async I/O, general-purpose threads (`par for` covers data parallelism), and a
 package manager. Memory is freed at exit or with `free()`; there is no GC
 (see [Memory model](docs/guide.md#20-memory-model)).
 

@@ -14,8 +14,8 @@
 //    Optional: DISCORD_CHANNEL=<id> to answer in one channel only (Developer Mode > right-click > Copy ID).
 // 4. bolt run examples/discord_bot.bt
 //
-// Needs OpenSSL for the encrypted WebSocket (preinstalled on Linux; `brew install openssl@3` on macOS; comes with
-// Git for Windows) and curl for sending replies.
+// Needs OpenSSL for the encrypted connections (preinstalled on Linux; `brew install openssl@3` on macOS; comes with
+// Git for Windows, or `winget install ShiningLight.OpenSSL.Light`).
 import "http"
 import "json"
 

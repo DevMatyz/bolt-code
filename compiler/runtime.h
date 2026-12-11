@@ -330,6 +330,29 @@ static bt_str bt_str_dup_buf(const char *b, int n) {
     return (bt_str){p, n};
 }
 static bt_str bt_to_str_u(uint64_t u) { char b[24]; char *p = bt_utoa(b + 24, u); return bt_str_dup_buf(p, (int)(b + 24 - p)); }
+/* an integer's digits in a caller's 24-byte buffer (for fused concatenations) */
+static inline bt_str bt_itoa_s(int64_t x, char *b) { char *p = bt_itoa(b + 24, x); return (bt_str){p, (int64_t)(b + 24 - p)}; }
+static inline bt_str bt_utoa_s(uint64_t x, char *b) { char *p = bt_utoa(b + 24, x); return (bt_str){p, (int64_t)(b + 24 - p)}; }
+/* a + b + c + ...: one allocation (or an in-place append to the newest string) and one copy per part */
+static bt_str bt_str_catn(const bt_str *p, int n) {
+    size_t tot = 0;
+    for (int i = 0; i < n; i++) tot += (size_t)p[i].len;
+    if (tot == 0) return (bt_str){"", 0};
+    bt_str a = p[0];
+    if ((size_t)a.len == tot) return a;
+    char *end = (char *)a.ptr + a.len, *base, *dst;
+    int i = 0;
+    size_t rest = tot - (size_t)a.len;
+    if (a.len && end == bt_arena_p && (size_t)(bt_arena_end - bt_arena_p) >= rest) {
+        base = (char *)a.ptr; dst = end; bt_arena_p = end + rest; i = 1;        /* extend the newest string */
+    } else if (a.len && a.ptr == bt_big_ptr && (size_t)a.len == bt_big_used && tot <= bt_big_cap) {
+        base = (char *)a.ptr; dst = end; bt_big_used = tot; i = 1;
+    } else {
+        base = dst = bt_salloc(tot);
+    }
+    for (; i < n; i++) { memcpy(dst, p[i].ptr, (size_t)p[i].len); dst += p[i].len; }
+    return (bt_str){base, (int64_t)tot};
+}
 static bt_str bt_to_str_i(int64_t x) { char b[24]; char *p = bt_itoa(b + 24, x); return bt_str_dup_buf(p, (int)(b + 24 - p)); }
 static bt_str bt_to_str_f64(double x) { char b[64]; int n = bt_fmt_f64(b, 60, x); return bt_str_dup_buf(b, n); }
 static bt_str bt_to_str_f32(float x) { char b[64]; int n = bt_fmt_f32(b, 60, x); return bt_str_dup_buf(b, n); }
@@ -374,13 +397,6 @@ static bt_str bt_repeat(bt_str s, int64_t n) {
 }
 
 /* ---------- f-string formatting ---------- */
-static bt_str bt_strcat_n(int n, const bt_str *parts) {        /* one allocation for the whole result */
-    int64_t total = 0;
-    for (int i = 0; i < n; i++) total += parts[i].len;
-    char *p = bt_salloc((size_t)total); int64_t o = 0;
-    for (int i = 0; i < n; i++) { memcpy(p + o, parts[i].ptr, (size_t)parts[i].len); o += parts[i].len; }
-    return (bt_str){p, total};
-}
 static bt_str bt_fmt_float(double x, int prec, char conv) {   /* conv: 'f' fixed or 'e' exponent */
     if (isnan(x)) return (bt_str){"NaN", 3};
     if (isinf(x)) return x < 0 ? (bt_str){"-inf", 4} : (bt_str){"inf", 3};
@@ -570,6 +586,44 @@ static bt_lib_t bt_lib_open(const char *p) { return dlopen(p, RTLD_NOW | RTLD_GL
 static void *bt_lib_sym(bt_lib_t l, const char *n) { return dlsym(l, n); }
 #endif
 
+#if defined(_WIN32)
+#include <wincrypt.h>
+/* copy the Windows "ROOT" certificate store into OpenSSL's trust store (crypt32 and libcrypto are loaded at
+   run time like libssl, so programs that never use TLS link neither) */
+static void bt_ssl_win_roots(bt_lib_t ssl_lib, void *ctx) {
+    void *(*get_store)(void *) = (void *(*)(void *))bt_lib_sym(ssl_lib, "SSL_CTX_get_cert_store");
+    const char *cryptos[] = { "libcrypto-3-x64.dll", "libcrypto-1_1-x64.dll", "msys-crypto-3.dll", "libcrypto-3.dll",
+                              "libcrypto-1_1.dll" };
+    HMODULE crypto = NULL;
+    for (size_t i = 0; i < sizeof cryptos / sizeof *cryptos && !crypto; i++) crypto = GetModuleHandleA(cryptos[i]);
+    HMODULE c32 = LoadLibraryA("crypt32.dll");
+    if (!get_store || !crypto || !c32) return;
+    void *(*d2i)(void **, const unsigned char **, long) = (void *(*)(void **, const unsigned char **, long))
+        GetProcAddress(crypto, "d2i_X509");
+    int (*add)(void *, void *) = (int (*)(void *, void *))GetProcAddress(crypto, "X509_STORE_add_cert");
+    void (*x509_free)(void *) = (void (*)(void *))GetProcAddress(crypto, "X509_free");
+    HCERTSTORE (WINAPI *open_store)(HCRYPTPROV_LEGACY, LPCSTR) =
+        (HCERTSTORE (WINAPI *)(HCRYPTPROV_LEGACY, LPCSTR))GetProcAddress(c32, "CertOpenSystemStoreA");
+    PCCERT_CONTEXT (WINAPI *next)(HCERTSTORE, PCCERT_CONTEXT) =
+        (PCCERT_CONTEXT (WINAPI *)(HCERTSTORE, PCCERT_CONTEXT))GetProcAddress(c32, "CertEnumCertificatesInStore");
+    BOOL (WINAPI *close_store)(HCERTSTORE, DWORD) =
+        (BOOL (WINAPI *)(HCERTSTORE, DWORD))GetProcAddress(c32, "CertCloseStore");
+    void *store = get_store(ctx);
+    if (!d2i || !add || !x509_free || !open_store || !next || !close_store || !store) return;
+    const char *names[] = { "ROOT", "CA" };
+    for (int k = 0; k < 2; k++) {
+        HCERTSTORE h = open_store(0, names[k]);
+        if (!h) continue;
+        for (PCCERT_CONTEXT c = next(h, NULL); c; c = next(h, c)) {
+            const unsigned char *der = c->pbCertEncoded;
+            void *x = d2i(NULL, &der, (long)c->cbCertEncoded);
+            if (x) { add(store, x); x509_free(x); }    /* duplicates are refused harmlessly */
+        }
+        close_store(h, 0);
+    }
+}
+#endif
+
 static int bt_ssl_load(void) {
     static int tried;
     if (tried) return bt_ssl.ok;
@@ -655,6 +709,10 @@ static int bt_ssl_load(void) {
             if (f) { fclose(f); a.ctx_load_locations(a.ctx, p, NULL); break; }
         }
     }
+#endif
+#if defined(_WIN32)
+    /* and the certificates Windows itself trusts, so https works whichever OpenSSL build was found */
+    if (!cafile) bt_ssl_win_roots(lib, a.ctx);
 #endif
     (void)have_ca;
     a.ok = 1;

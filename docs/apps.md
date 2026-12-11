@@ -73,17 +73,26 @@ bolt run examples/discord_webhook.bt -- "Build finished ✅"
 ```
 
 **A bot that answers commands.** [`examples/discord_bot.bt`](../examples/discord_bot.bt) answers `!ping`,
-`!roll`, `!fib` and `!help` in a channel. The setup steps are at the top of the file: create an application, copy
-its bot token, turn on the Message Content Intent, invite the bot, and set `DISCORD_TOKEN` and
-`DISCORD_CHANNEL`. Adding a command is one more `if` in its `answer` function.
+`!roll`, `!fib` and `!help`. The setup steps are at the top of the file: create an application, copy its bot
+token, turn on the Message Content Intent, invite the bot, and set `DISCORD_TOKEN`:
 
-The bot polls Discord's REST API every two seconds, so it needs nothing but `curl`. Discord's real-time
-gateway (instant events, presence, voice) needs a WebSocket connection, which Bolt doesn't have yet.
+```sh
+export DISCORD_TOKEN="..."          # Windows: set DISCORD_TOKEN=...
+bolt run examples/discord_bot.bt
+```
+
+It connects to Discord's real-time gateway over a WebSocket, so messages arrive the moment they're sent, with no
+polling. The whole protocol is about 60 lines of the example: receive `hello`, send `identify` with the token,
+send a heartbeat every few seconds (`ws_recv` with a timeout makes that a plain loop), and handle the
+`MESSAGE_CREATE` events. Replies go out through Discord's REST API with `http_post_json`. Adding a command is one
+more `if` in its `answer` function. It reconnects when Discord asks it to, and stops with a clear message if the
+token is wrong (close code 4004) or the Message Content Intent is off (4014). Set `DISCORD_CHANNEL` to answer in
+one channel only.
 
 **Could you port the Discord app itself to Bolt?** No. The Discord client is a large closed-source Electron
-application (JavaScript, a web UI, voice and video codecs). Bolt has no graphical user interface toolkit, no
-WebSockets and no audio, so it can't replace it. What Bolt is good at here is the server side: bots, webhooks,
-integrations and services that talk to Discord's API.
+application (JavaScript, a web UI, voice and video codecs). Bolt has no graphical user interface toolkit and no
+audio, so it can't replace it. What Bolt is good at here is the server side: bots, webhooks, integrations and
+services that talk to Discord's API and gateway.
 
 ## Command-line tools
 
@@ -128,7 +137,9 @@ Be realistic about these before starting a big project:
 
 - **No GUI toolkit.** Desktop apps with windows and buttons need a C library through `extern fn` and
   wrappers. A web page served by Bolt is often the easier interface.
-- **No WebSockets, TLS sockets or async I/O.** https works through the `http` module (curl). A server built
-  with `tcp_accept` handles one connection at a time.
+- **No async I/O or general-purpose threads.** A server built with `tcp_accept` (HTTP or WebSocket) handles
+  one connection at a time. A client can still juggle work with timeouts: `ws_recv(ws, ms)` and `tcp_wait`.
+- **TLS needs OpenSSL on the machine** (see [Network](reference.md#network-tcp-tls-websockets)). Without it,
+  `http` falls back to curl and `wss://` doesn't work.
 - **No generics or closures**, so containers of your own types are written per type.
 - **No package manager.** Share code by copying `.bt` files or putting them in `lib/`.

@@ -172,7 +172,7 @@ These work the same on Linux, macOS and Windows.
 `shell` and `shell_output` hand `cmd` to the shell as it is, so never build a command from text a user typed
 without quoting it. The `http` module avoids this by passing everything to `curl` through a file.
 
-## Network (TCP)
+## Network (TCP, TLS, WebSockets)
 
 Sockets are plain `i64` handles; `-1` means the call failed. Calls block until they can finish.
 
@@ -184,6 +184,9 @@ Sockets are plain `i64` handles; `-1` means the call failed. Calls block until t
 | `tcp_send(sock: i64, data: str)` | `i64` | Send all of `data`. Returns the bytes sent, or `-1`. |
 | `tcp_recv(sock: i64, max: i64)` | `str` | Receive up to `max` bytes: whatever has arrived, at least one byte. `""` when the other side has closed the connection. |
 | `tcp_close(sock: i64)` | — | Close a socket. |
+| `tcp_wait(sock: i64, timeout_ms: i64)` | `bool` | Wait until `sock` has data to read. False if `timeout_ms` passed first; a negative timeout waits forever. |
+| `tls_connect(host: str, port: i64)` | `i64` | An encrypted (TLS) connection. The server's certificate is checked against `host` and the system's trusted certificates; `-1` if it can't be verified. Use the result with `tcp_send`, `tcp_recv`, `tcp_wait` and `tcp_close` like any socket. |
+| `tls_available()` | `bool` | True if OpenSSL was found (see below). |
 
 ```bolt
 let server = tcp_listen(9000)
@@ -195,8 +198,42 @@ loop {
 }
 ```
 
-TCP is a stream: one `tcp_send` can arrive as several `tcp_recv` results, and the other way round. For
-encrypted connections (https), use the `http` module below.
+TCP is a stream: one `tcp_send` can arrive as several `tcp_recv` results, and the other way round.
+
+**TLS needs OpenSSL**, which Bolt loads when a program first uses it, so programs that don't use TLS don't need it
+and building needs no OpenSSL headers. Linux has it already (`libssl3`). On macOS run `brew install openssl@3`. On
+Windows, Git for Windows ships it, or install it with `winget install ShiningLight.OpenSSL.Light`; Bolt also
+trusts the certificates in the Windows certificate store. Set `BOLT_LIBSSL` to the library's path if it is
+somewhere unusual, and `SSL_CERT_FILE` to a CA bundle to trust other certificates.
+
+### WebSockets
+
+A WebSocket carries whole text messages both ways over one connection, so a server can push events the moment
+they happen (this is how Discord's gateway works). The handle is a socket like any other.
+
+| Function | Returns | Description |
+|---|---|---|
+| `ws_connect(url: str)` | `i64` | Open a `ws://` or `wss://` (TLS) WebSocket. `-1` on failure. |
+| `ws_accept(conn: i64, request: str)` | `i64` | Server side: answer the upgrade request read with `http_read_request` and return the WebSocket, or `-1` if it wasn't one. |
+| `ws_send(ws: i64, text: str)` | `bool` | Send one message. |
+| `ws_recv(ws: i64, timeout_ms: i64)` | `str` | The next message. `""` if `timeout_ms` passed first or the connection closed (check `ws_is_open`). A negative timeout waits forever. Pings are answered for you, and fragmented messages are put back together. |
+| `ws_is_open(ws: i64)` | `bool` | False once either side has closed the connection. |
+| `ws_close(ws: i64)` | — | Send a close frame and close the connection. |
+| `ws_close_code(ws: i64)` | `i64` | The code in the close frame the other side sent (for example Discord's 4004, "bad token"), 0 if none. |
+
+```bolt
+let ws = ws_connect("wss://echo.example.com/")
+ws_send(ws, "hello")
+loop {
+    let msg = ws_recv(ws, 1000)                  // wait up to a second
+    if !ws_is_open(ws) { break }
+    if msg != "" { println("got: ", msg) } else { println("tick") }
+}
+```
+
+A WebSocket server is a `tcp_accept` loop that calls `http_read_request` and `ws_accept`
+([example](../tests/net/ws_echo_server.bt)). It serves one connection at a time, like the rest of Bolt's
+networking.
 
 ## Library modules
 
@@ -226,9 +263,10 @@ println(json_str(json_get(json_get(user, "address"), "city")))  // Oslo
 
 ### http
 
-An HTTP client (https included) and helpers for writing servers. The client runs the `curl` program, which ships
-with Linux, macOS and Windows 10 or newer. Every argument travels through a curl config file, never through the
-shell, so URLs, headers and bodies may contain any character.
+An HTTP client (https included) and helpers for writing servers. The client is written in Bolt on top of
+`tcp_connect` and `tls_connect`: it follows redirects and decodes chunked replies. If OpenSSL can't be found it
+falls back to the `curl` program (which ships with Linux, macOS and Windows 10 or newer), passing every argument
+through a curl config file, never through the shell.
 
 | Function | Returns | Description |
 |---|---|---|

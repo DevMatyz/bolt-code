@@ -9,7 +9,7 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 
 # =============================================================================
@@ -1035,6 +1035,7 @@ class Gen:
         self.pack_lets, self.pack_params = set(), set()
         self.noalias_lets = set()
         self.map_hits = []           # (map var, key var, C slot index) inside `if has(m, k)` blocks
+        self.cat_parts = {}          # C text of a fused string concatenation -> its parts
         self.rptr = {}           # array C name -> restrict data pointer, inside an unroll-and-jammed nest
 
     # ------------------------------------------------------------- types
@@ -3387,7 +3388,7 @@ class Gen:
         bop = op[:-1]
         if lt == "str" and bop == "+":
             rc = self.coerce(s.value, "str", "string concatenation")
-            self.emit(f"{lc} = bt_str_concat({lc}, {rc});")
+            self.emit(f"{lc} = {self.str_cat([lc, rc])};")
             return
         if lt not in NUMS:
             err(s, f"'{op}' needs a number, found {tstr(lt)}")
@@ -3727,6 +3728,45 @@ class Gen:
         return f"({self.strip(cc)} ? {self.coerce(n.a, t, 'if branch')} : {self.coerce(n.b, t, 'else branch')})", t
 
     # ------------------------------------------------------------- to_str and f-strings
+    @staticmethod
+    def whole_call(c, fname):
+        """The argument text if `c` is exactly one call `fname(...)`, else None."""
+        if not (c.startswith(fname + "(") and c.endswith(")")):
+            return None
+        depth = 0
+        for i, ch in enumerate(c[len(fname):]):
+            depth += ch == "("
+            depth -= ch == ")"
+            if depth == 0 and i != len(c) - len(fname) - 1:
+                return None
+        return c[len(fname) + 1:-1]
+
+    def str_cat(self, parts):
+        """Fused string concatenation: `a + b + c` measures the total and copies every part once, instead of
+        building each intermediate string. Integers converted with to_str inside the chain are formatted into a
+        stack buffer, so they need no string of their own."""
+        flat = []
+        for p in parts:
+            flat.extend(self.cat_parts.get(p, [p]))
+        if len(flat) == 2 and not any(self.whole_call(p, f) is not None for p in flat
+                                      for f in ("bt_to_str_i", "bt_to_str_u")):
+            c = f"bt_str_concat({flat[0]}, {flat[1]})"
+            self.cat_parts[c] = flat
+            return c
+        out = []
+        for p in flat:
+            a = self.whole_call(p, "bt_to_str_i")
+            u = self.whole_call(p, "bt_to_str_u")
+            if a is not None:
+                out.append(f"bt_itoa_s((int64_t)({a}), (char[24]){{0}})")
+            elif u is not None:
+                out.append(f"bt_utoa_s((uint64_t)({u}), (char[24]){{0}})")
+            else:
+                out.append(p)
+        c = f"bt_str_catn((bt_str[]){{{', '.join(out)}}}, {len(out)})"
+        self.cat_parts[c] = flat
+        return c
+
     def to_str_code(self, node, c, t):
         t = self.concrete(t)
         if t == "str":
@@ -3794,7 +3834,7 @@ class Gen:
             return '((bt_str){"", 0})', "str"
         if len(cs) == 1:
             return cs[0], "str"
-        return f"bt_strcat_n({len(cs)}, (bt_str[]){{{', '.join(cs)}}})", "str"
+        return self.str_cat(cs), "str"
 
     # ------------------------------------------------------------- expressions
     def int_lit(self, n, v, exp):
@@ -4066,7 +4106,7 @@ class Gen:
                 err(n, f"cannot compare {tstr(t)} with '{op}'")
             return f"({lc} {op} {rc})", "bool"
         if op == "+" and t == "str":
-            return f"bt_str_concat({lc}, {rc})", "str"
+            return self.str_cat([lc, rc]), "str"
         if t not in NUMS and t not in ("ilit", "flit"):
             err(n, f"'{op}' cannot be used on {tstr(t)}")
         if op in ("%", "&", "|", "^") and t not in INTS and t != "ilit":

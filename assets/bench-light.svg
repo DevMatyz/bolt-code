@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="694" viewBox="0 0 800 694" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, Helvetica, Arial, sans-serif">
 <title id="t">How much faster Bolt is than C and Rust</title>
-<desc id="d">Their time divided by Bolt time, per benchmark. fib: 34.47x faster than C, 38.93x faster than Rust; sort (1 thread): 6.54x faster than C, 1.11x faster than Rust; mandelbrot: 5.19x faster than C, 5.09x faster than Rust; matmul: 2.95x faster than C, 3.04x faster than Rust; sieve: 1.62x faster than C, 1.45x faster than Rust; hashmap: 1.44x faster than C, 1.79x faster than Rust; strings: 1.41x faster than C, 1.29x faster than Rust; nbody: 1.36x faster than C, 0.98x faster than Rust; sort (all cores): 12.17x faster than C, 2.01x faster than Rust; mandelbrot_par: 5.01x faster than C, 5.04x faster than Rust; matmul_par: 1.97x faster than C, 1.98x faster than Rust; collatz_par: 1.61x faster than C, 1.62x faster than Rust.</desc>
+<desc id="d">Their time divided by Bolt time, per benchmark. fib: 34.47x faster than C, 38.93x faster than Rust; sort (1 thread): 6.54x faster than C, 1.11x faster than Rust; mandelbrot: 5.19x faster than C, 5.09x faster than Rust; matmul: 2.95x faster than C, 3.04x faster than Rust; sieve: 1.62x faster than C, 1.45x faster than Rust; hashmap: 1.44x faster than C, 1.79x faster than Rust; strings: 1.50x faster than C, 1.46x faster than Rust; nbody: 1.36x faster than C, 0.98x faster than Rust; sort (all cores): 12.17x faster than C, 2.01x faster than Rust; mandelbrot_par: 5.01x faster than C, 5.04x faster than Rust; matmul_par: 1.97x faster than C, 1.98x faster than Rust; collatz_par: 1.61x faster than C, 1.62x faster than Rust.</desc>
 <rect x="0.5" y="0.5" width="799" height="693" rx="12" fill="#ffffff" stroke="#d0d7de"/>
 <text x="28" y="40" font-size="20" font-weight="600" fill="#191919">How much faster Bolt is than C and Rust</text>
 <text x="28" y="64" font-size="13" fill="#666666">Their time ÷ Bolt’s time for the same program with identical output, best of 10 runs. Log scale; higher is better.</text>
@@ -59,10 +59,10 @@
 <path d="M200.00,346 h73.49 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-73.49 z" fill="#f47230"/>
 <text x="283.49" y="356.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.79×</text>
 <text x="188" y="387.5" font-size="13" text-anchor="end" fill="#191919">strings</text>
-<path d="M200.00,370 h41.42 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-41.42 z" fill="#257de0"/>
-<text x="251.42" y="380.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.41×</text>
-<path d="M200.00,384 h29.75 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-29.75 z" fill="#f47230"/>
-<text x="239.75" y="394.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.29×</text>
+<path d="M200.00,370 h49.59 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-49.59 z" fill="#257de0"/>
+<text x="259.59" y="380.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.50×</text>
+<path d="M200.00,384 h46.08 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-46.08 z" fill="#f47230"/>
+<text x="256.08" y="394.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.46×</text>
 <text x="188" y="425.5" font-size="13" text-anchor="end" fill="#191919">nbody</text>
 <path d="M200.00,408 h36.45 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-36.45 z" fill="#257de0"/>
 <text x="246.45" y="418.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.36×</text>

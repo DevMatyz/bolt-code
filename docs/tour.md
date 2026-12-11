@@ -174,8 +174,8 @@ fn main() {
 }
 ```
 
-The `http` module adds `http_get("https://...")` and a small web server toolkit. See
-[Building real programs](apps.md) for a web server and a Discord bot.
+The `http` module adds `http_get("https://...")` and a small web server toolkit, and `ws_connect` opens a
+WebSocket. See [Building real programs](apps.md) for a web server and a real-time Discord bot.
 
 ## 10. Tests
 

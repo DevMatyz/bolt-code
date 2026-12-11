@@ -8,7 +8,7 @@
 | matmul | 0.094 | 0.093 | 0.277 | 0.286 | **2.95x faster** ³ | **3.04x faster** ³ | yes |
 | sieve | 0.381 | 0.377 | 0.618 | 0.551 | **1.62x faster** ⁴ | **1.45x faster** ⁴ | yes |
 | hashmap | 0.477 | 0.474 | 0.689 | 0.856 | **1.44x faster** | **1.79x faster** | yes |
-| strings | 0.362 | 0.355 | 0.510 | 0.467 | **1.41x faster** | **1.29x faster** | yes |
+| strings | 0.331 | 0.337 | 0.496 | 0.483 | **1.50x faster** ⁶ | **1.46x faster** ⁶ | yes |
 | nbody | 1.549 | 1.547 | 2.102 | 1.514 | **1.36x faster** ⁵ | tie (within noise) ⁵ | yes |
 
 ## Multi-threaded (Bolt `par for` vs C pthreads vs Rust `std::thread::scope`)
@@ -30,7 +30,9 @@
 
 ⁵ Bolt and Rust compile nbody to nearly the same machine code and both run at the CPU's limit for its chain of dependent operations, so they tie ([why](../docs/performance.md#nbody-a-tie-with-rust-and-faster-than-c)). The plain C version is slower because clang doesn't fully unroll its loops over the 5 bodies. With `#pragma clang loop unroll(full)` added, C takes 1.86 s, still 1.2x slower than Bolt.
 
-On this shared VM, differences under about 5% are noise. The memory-heavy benchmarks (strings, hashmap, sieve) can vary by 10% between runs: in a second run, strings was 1.28x faster than C and 1.31x faster than Rust.
+⁶ Bolt 1.5 builds `a + b + c` and f-strings in one step: it adds up the lengths, then copies each part once, appending in place when the left side is the newest string. `to_str(int)` inside such a chain writes its digits straight into a stack buffer instead of making a string of its own. Bolt 1.4 took 0.385 s on the same machine in the same session. These numbers come from a separate, later session than the rows above.
+
+On this shared VM, differences under about 5% are noise. The memory-heavy benchmarks (strings, hashmap, sieve) can vary by 10% between runs.
 
 Best of 10 interleaved runs on a 4-core x86-64 VM. Bolt and C both use clang 22 (C with `-O3 -march=native
 -fno-math-errno -ffp-contract=off`); Rust uses `-C opt-level=3 -C target-cpu=native -C codegen-units=1

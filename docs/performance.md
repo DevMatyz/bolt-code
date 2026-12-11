@@ -17,8 +17,8 @@ code. On 12 benchmarks, each written the plain way in Bolt, C and Rust with the 
 - **Recursion, 34x faster than C.** Bolt inlines small recursive functions into themselves, and LLVM then
   merges repeated calls. fib makes far fewer calls; each call is no faster. See [fib](#fib-34x-faster-than-c-by-making-fewer-calls).
 - **Built-ins, 1.3x to 12x faster.** Bolt's radix sort beats C's `qsort` by 6.5x single-threaded. Its hash maps
-  beat a typical hand-written C map by 1.4x. With arena strings, building, hashing and splitting strings is 1.3x
-  to 1.4x faster than C's `snprintf`, `realloc` and `memchr` code. These compare libraries, not generated code.
+  beat a typical hand-written C map by 1.4x. With arena strings, building, hashing and splitting strings is
+  1.5x faster than C's `snprintf`, `realloc` and `memchr` code. These compare libraries, not generated code.
 - **nbody: a tie with Rust, 1.36x faster than plain C.** Bolt and Rust both run it at the CPU's speed limit
   ([why](#nbody-a-tie-with-rust-and-faster-than-c)).
 - **Multi-core in one keyword.** `par for` spreads a loop across every core with dynamic load balancing and
@@ -49,7 +49,7 @@ Reproduce with `python3 bench/run.py` (sources in `bench/bolt/`, `bench/c/` and 
 | matmul | 0.094 | 0.093 | 0.277 | 0.286 | **2.95x faster** ³ | **3.04x faster** ³ | yes |
 | sieve | 0.381 | 0.377 | 0.618 | 0.551 | **1.62x faster** ⁴ | **1.45x faster** ⁴ | yes |
 | hashmap | 0.477 | 0.474 | 0.689 | 0.856 | **1.44x faster** | **1.79x faster** | yes |
-| strings | 0.362 | 0.355 | 0.510 | 0.467 | **1.41x faster** | **1.29x faster** | yes |
+| strings | 0.331 | 0.337 | 0.496 | 0.483 | **1.50x faster** | **1.46x faster** | yes |
 | nbody | 1.549 | 1.547 | 2.102 | 1.514 | **1.36x faster** ⁵ | tie (within noise) ⁵ | yes |
 
 ### Multi-threaded (Bolt `par for` vs C pthreads vs Rust `std::thread::scope`)
@@ -71,7 +71,7 @@ Reproduce with `python3 bench/run.py` (sources in `bench/bolt/`, `bench/c/` and 
 
 ⁵ Bolt and Rust compile nbody to nearly the same machine code and both run at the CPU's limit for its chain of dependent operations, so they tie ([why](#nbody-a-tie-with-rust-and-faster-than-c)). The plain C version is slower because clang doesn't fully unroll its loops over the 5 bodies. With `#pragma clang loop unroll(full)` added, C takes 1.86 s, still 1.2x slower than Bolt.
 
-On this shared VM, differences under about 5% are noise. The memory-heavy benchmarks (strings, hashmap, sieve) can vary by 10% between runs: in a second run, strings was 1.28x faster than C and 1.31x faster than Rust.
+On this shared VM, differences under about 5% are noise. The memory-heavy benchmarks (strings, hashmap, sieve) can vary by 10% between runs.
 
 The multi-threaded C and Rust versions use the same dynamic chunking that Bolt's thread pool uses (an atomic
 counter), except matmul, which splits its rows into equal blocks. Rust uses `iter_mut().zip()` in matmul so it
@@ -96,7 +96,10 @@ can drop its bounds checks.
    Arena strings carry no NUL terminator, so a string built right after another is *adjacent* to it in memory,
    and `a + b` on adjacent strings copies nothing. Appending to the most recently built string extends it in place.
    `s += x` in a loop is therefore amortized O(len(x)). In the first version of Bolt this pattern was O(n²) and the
-   strings benchmark ran out of memory; now it is 1.3x to 1.4x faster than C and Rust.
+   strings benchmark ran out of memory; now it is about 1.5x faster than C and Rust.
+   A chain like `"user_" + to_str(i) + "_" + to_str(j)` (or the same f-string) is built in one step: the lengths are
+   added up first, every part is copied once, and `to_str` of an integer writes its digits into a stack buffer
+   instead of making a string of its own. That took the strings benchmark from 0.385 s to 0.331 s.
 4. **Hash maps built for speed.** A SwissTable-style design: one control byte per slot, probed 8 slots at a time,
    keys and values side by side, and a fast mixing hash. `m[k] += 1` finds or inserts in one probe, and
    `if has(m, k) { ... m[k] ... }` looks the key up once ([details](#hash-maps-faster-than-c-and-rust)).
