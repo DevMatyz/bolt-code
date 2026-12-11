@@ -1,0 +1,95 @@
+// [bool] arrays made with [true; n] / [false; n] are stored as bits when the compiler can prove
+// nothing observes the difference. These checks compare against arrays that must stay unpacked.
+
+fn count_true(a: [bool]) -> i64 {          // only ever receives packed arrays
+    var c = 0
+    for x in a { if x { c += 1 } }
+    return c
+}
+
+fn mark_multiples(a: [bool], k: i64) {     // writes through a packed parameter
+    var j = k
+    while j < len(a) { a[j] = true; j += k }
+}
+
+fn first_false(a: [bool]) -> i64 {         // called with a packed AND an unpacked array: neither packs
+    for i, x in a { if !x { return i } }
+    return -1
+}
+
+fn sieve(n: i64) -> i64 {
+    var comp = [false; n + 1]
+    var count = 0
+    for i in 2..=n {
+        if !comp[i] {
+            count += 1
+            var j = i * i
+            while j <= n { comp[j] = true; j += i }
+        }
+    }
+    return count
+}
+
+fn main() {
+    println(sieve(100), " ", sieve(1_000_000))
+
+    // sizes around the 64-bit word boundaries, filled with true and false
+    for n in [0, 1, 63, 64, 65, 127, 128, 1000] {
+        let n2 = n                     // a runtime length
+        var t = [true; n2]
+        var f = [false; n2]
+        if n2 > 0 {
+            t[n2 - 1] = false
+            f[n2 - 1] = true
+        }
+        print(len(t), ":", count_true(t), ",", count_true(f), " ")
+    }
+    println()
+
+    // writes of computed values, toggling, and writes through a function
+    let m = 200
+    var bits = [false; m + 0]
+    for i in 0..m { bits[i] = i % 3 == 0 }
+    for i in 0..m { bits[i] = !bits[i] }
+    mark_multiples(bits, 7)
+    var s = 0
+    for i, b in bits { if b { s += i } }
+    println(count_true(bits), " ", s)
+
+    // shared with a par for for reading only: may be packed
+    var flags = [false; m + 1]
+    for i in 0..=m step 5 { flags[i] = true }
+    var hits = 0
+    par for i in 0..=m {
+        if flags[i] { hits += 1 }
+    }
+    println(hits)
+
+    // written inside a par for: must stay one byte per element (threads write neighbours)
+    var seen = [false; m + 2]
+    par for i in 0..m + 2 {
+        seen[i] = i % 2 == 1
+    }
+    var odd = 0
+    for x in seen { if x { odd += 1 } }
+    println(odd)
+
+    // printed, reassigned, copied or pushed to: ordinary arrays
+    var p = [true; m / 50]
+    p[1] = false
+    println(p)
+    var r = [false; m]
+    r = [true; 3]
+    var c = [false; m / 40]
+    let c2 = copy(c)
+    c2[0] = true
+    var g = [false; 2 + m / 100]
+    push(g, true)
+    println(r, " ", c, " ", c2, " ", g)
+
+    // the same function on a packed and an unpacked array
+    var u1 = [true; m / 10]
+    u1[7] = false
+    var u2 = [true, true, false]
+    println(first_false(u1), " ", first_false(u2))
+}

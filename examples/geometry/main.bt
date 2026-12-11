@@ -1,0 +1,8 @@
+import "shapes"
+
+fn main() {
+    let v = vec2(3.0, 4.0).add(vec2(1.0, 1.0))   // method-call syntax: add(vec2(..), vec2(..))
+    println(v, " has length ", v.length())
+    let square = [vec2(0.0, 0.0), vec2(2.0, 0.0), vec2(2.0, 2.0), vec2(0.0, 2.0)]
+    println("area of square: ", polygon_area(square))
+}

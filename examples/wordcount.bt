@@ -1,0 +1,28 @@
+// Counts words from stdin and prints the 10 most common.
+//   echo "the cat and the hat" | bolt run examples/wordcount.bt
+struct Entry { word: str, count: i64 }
+
+fn main() {
+    var counts: {str: i64} = {}
+    loop {
+        let line = read_line()
+        if eof() { break }
+        for w in split(lower(line), " ") {
+            let t = trim(w)
+            if len(t) > 0 { counts[t] += 1 }
+        }
+    }
+    var entries: [Entry] = []
+    for w, c in counts { entries.push(Entry { word: w, count: c }) }
+    // simple selection of the top 10 (sort() handles numbers and strings)
+    for rank in 0..min(10, len(entries)) {
+        var best = rank
+        for i in rank + 1..len(entries) {
+            if entries[i].count > entries[best].count { best = i }
+        }
+        let tmp = entries[rank]
+        entries[rank] = entries[best]
+        entries[best] = tmp
+        println(entries[rank].count, "  ", entries[rank].word)
+    }
+}

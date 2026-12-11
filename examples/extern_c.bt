@@ -1,0 +1,8 @@
+// Call any C function by declaring it with `extern fn`.
+extern fn cbrt(x: f64) -> f64          // from libm (always linked)
+extern fn getpid() -> i32              // from libc
+
+fn main() {
+    println("cube root of 8 = ", cbrt(8.0))
+    println("my pid is positive: ", getpid() > 0)
+}

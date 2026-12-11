@@ -1,0 +1,26 @@
+// string building semantics: appends must never change earlier strings
+fn main() {
+    let a = to_str(5)
+    let b = a + "x"
+    let c = a + "y"
+    var s = "start"
+    let snap = s
+    for i in 0..5 { s += to_str(i) }
+    let t = trim("  ab  ")
+    let u = t + "!"
+    var big = ""
+    for i in 0..30000 { big += "0123456789" }
+    let big_snap = big
+    big += "END"
+    let big2 = big_snap + "X"
+    var parts: [str] = []
+    for i in 0..5 { parts.push("p" + to_str(i)) }
+    let joined = join(parts, "+")
+    let again = joined + joined
+    println(a, " ", b, " ", c, " ", snap, " ", s, " ", t, " ", u, " ", len(big), " ", len(big_snap), " ",
+            substr(big, len(big) - 5, len(big)), " ", substr(big2, len(big2) - 3, len(big2)))
+    println(parts, " ", joined, " ", again, " ", upper(a + "abc"), " ", repeat("ab", 3) + "!", " ", -1234567, to_str(-1234567))
+    var m: {str: i64} = {}
+    for i in 0..20000 { m["k" + to_str(i % 1000)] += 1 }
+    println(len(m), " ", m["k7"], " ", m["k999"], " ", has(m, "k1000"))
+}

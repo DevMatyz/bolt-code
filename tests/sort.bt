@@ -1,0 +1,25 @@
+fn check_i(xs: [i64]) -> bool {
+    for i in 1..len(xs) { if xs[i - 1] > xs[i] { return false } }
+    return true
+}
+fn main() {
+    seed(7)
+    var a: [i64] = []
+    for i in 0..100000 { a.push(rand_int(-1000000, 1000000)) }
+    a.push(-9223372036854775807 - 1)
+    a.push(9223372036854775807)
+    sort(a)
+    println(check_i(a), " ", a[0], " ", a[len(a) - 1])
+    var f = [3.5, -0.0, -2.25, 1e300, -1e300, 0.5, 2.0, -7.0]
+    for i in 0..100 { f.push(rand_f64() * 200.0 - 100.0) }
+    sort(f)
+    var ok = true
+    for i in 1..len(f) { if f[i - 1] > f[i] { ok = false } }
+    println(ok, " ", f[0], " ", f[len(f) - 1])
+    var s = [5 as i8, -3, 127, -128, 0]
+    sort(s)
+    println(s)
+    var u = [200 as u8, 3, 255, 0, 17]
+    sort(u)
+    println(u)
+}

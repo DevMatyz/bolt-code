@@ -1,0 +1,18 @@
+# Benchmark builds (bench/run.py)
+bench/out/
+
+# Programs built from examples and tests
+*.o
+a.out
+/examples/*.exe
+/tests/*.exe
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store

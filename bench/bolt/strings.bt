@@ -1,0 +1,22 @@
+// string building, formatting, hashing by string key, splitting
+fn main() {
+    var counts: {str: i64} = {}
+    var total_len = 0
+    for i in 0..3_000_000 {
+        let key = "user_" + to_str(i % 50_000) + "_" + to_str(i % 7)
+        counts[key] += 1
+        total_len += len(key)
+    }
+    var csv = ""
+    for i in 0..200_000 {
+        csv += to_str(i * 3)
+        csv += ","
+    }
+    var fields = 0
+    var digits = 0
+    for part in split(csv, ",") {
+        fields += 1
+        digits += len(part)
+    }
+    println(len(counts), " ", total_len, " ", counts["user_42_0"], " ", fields, " ", digits)
+}

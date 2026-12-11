@@ -1,0 +1,56 @@
+// par for: results must be identical to a sequential loop for integer work
+fn is_prime(n: i64) -> bool {
+    if n < 2 { return false }
+    var d = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    return true
+}
+
+struct Cfg { scale: i64, offset: i64 }
+
+fn main() {
+    let n = 200_000
+    // reductions: sum, count, max, min, bitwise
+    var primes = 0
+    var sum = 0
+    var biggest = 0
+    var smallest = 1_000_000_000
+    var xor_all = 0
+    par for i in 0..n {
+        if is_prime(i) {
+            primes += 1
+            sum += i
+            biggest = max(biggest, i)
+            smallest = min(smallest, i)
+            xor_all ^= i
+        }
+    }
+    println(primes, " ", sum, " ", biggest, " ", smallest, " ", xor_all)
+
+    // writing to distinct array slots, reading captured values and structs
+    let cfg = Cfg { scale: 3, offset: 7 }
+    var out = [0; 1000]
+    par for i in 0..len(out) { out[i] = i * cfg.scale + cfg.offset }
+    var check = 0
+    for x in out { check += x }
+    println(check, " ", out[999])
+
+    // nested par for, inclusive range, continue, a 2-D grid
+    var grid = [[0; 64]; 64]
+    par for y in 0..=63 {
+        if y % 2 == 1 { continue }
+        par for x in 0..64 { grid[y][x] = x + y }
+    }
+    var g = 0
+    for row in grid { for v in row { g += v } }
+    println(g)
+
+    // empty and single-iteration ranges
+    var e = 0
+    par for i in 5..5 { e += 1 }
+    par for i in 9..10 { e += i }
+    println(e, " threads>0: ", threads() > 0)
+}

@@ -1,0 +1,114 @@
+// Loop nests that Bolt unroll-and-jams (runs several outer iterations together inside the inner
+// loops). Floating-point sums are order-sensitive, so any reordering would change these results.
+
+fn fill(n: i64, seed: i64) -> [f64] {
+    var a = [0.0; n]
+    for i in 0..n { a[i] = ((i * seed + 3) % 17) as f64 * 0.37 + 100000000.0 * ((i % 3) as f64) }
+    return a
+}
+
+fn fill_small(n: i64, seed: i64) -> [f64] {
+    var a = [0.0; n]
+    for i in 0..n { a[i] = ((i * seed + 3) % 17) as f64 * 0.037 - 0.3 }
+    return a
+}
+
+fn checksum(a: [f64]) -> f64 {
+    var s = 0.0
+    for i in 0..len(a) { s += a[i] * ((i % 7) as f64 + 1.0) }
+    return s
+}
+
+// arrays are parameters: they may be the same array, so Bolt checks that at run time
+fn matmul(a: [f64], b: [f64], c: [f64], n: i64, kk: i64, m: i64) {
+    for i in 0..n {
+        for k in 0..kk {
+            let aik = a[i * kk + k]
+            for j in 0..m {
+                c[i * m + j] += aik * b[k * m + j]
+            }
+        }
+    }
+}
+
+fn matvec(a: [f64], x: [f64], y: [f64], n: i64, m: i64) {
+    for i in 0..n {
+        var s = 0.0
+        for j in 0..m {
+            s += a[i * m + j] * x[j]
+        }
+        y[i] = s + y[i]
+    }
+}
+
+fn stencil(src: [f64], dst: [f64], n: i64, m: i64) {
+    for i in 1..n - 1 {
+        for j in 0..m {
+            dst[i * m + j] = src[(i - 1) * m + j] + 2.0 * src[i * m + j] + src[(i + 1) * m + j]
+        }
+    }
+}
+
+// not jammable: row i reads row i - 1 of the same array (must still be correct)
+fn prefix_rows(a: [f64], n: i64, m: i64) {
+    for i in 1..n {
+        for j in 0..m {
+            a[i * m + j] += a[(i - 1) * m + j] * 0.5
+        }
+    }
+}
+
+fn main() {
+    let n = 13
+    let kk = 7
+    let m = 11
+    let a = fill(n * kk, 5)
+    let b = fill(kk * m, 3)
+    var c = fill(n * m, 7)
+    matmul(a, b, c, n, kk, m)
+    println(checksum(c))
+    var sq = fill_small(9 * 9, 2)
+    matmul(sq, sq, sq, 9, 9, 9)            // all three the same array: runs the plain loops
+    println(checksum(sq))
+
+    // local arrays with sizes known only at run time
+    let p = len(args()) + 18
+    var x = fill(p, 4)
+    var y = fill(p, 6)
+    let big = fill(p * p, 9)
+    matvec(big, x, y, p, p)
+    println(checksum(y))
+
+    var g = fill(10 * 8, 11)
+    var h = fill(10 * 8, 1)
+    stencil(g, h, 10, 8)
+    println(checksum(h))
+    prefix_rows(g, 10, 8)
+    println(checksum(g))
+
+    // a nest in main over fresh local arrays (no run-time alias check needed)
+    var acc = [0.0; 6 * 5]
+    let w = fill(6 * 4, 13)
+    let v = fill(4 * 5, 2)
+    for i in 0..6 {
+        for k in 0..4 {
+            for j in 0..5 {
+                acc[i * 5 + j] += w[i * 4 + k] * v[k * 5 + j]
+            }
+        }
+    }
+    println(acc)
+
+    // par for over rows, jammed in blocks
+    var pc = fill(15 * 9, 1)
+    let pa = fill(15 * 6, 8)
+    let pb = fill(6 * 9, 10)
+    par for i in 0..15 {
+        for k in 0..6 {
+            for j in 0..9 {
+                pc[i * 9 + j] += pa[i * 6 + k] * pb[k * 9 + j]
+            }
+        }
+    }
+    println(checksum(pc))
+}

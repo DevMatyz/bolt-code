@@ -1,0 +1,46 @@
+// Bolt standard library extras: string helpers written in Bolt itself.
+// Use with:  import "strings"
+
+// Pads `s` on the left with spaces up to `width` bytes.
+fn pad_left(s: str, width: i64) -> str {
+    if len(s) >= width { return s }
+    return repeat(" ", width - len(s)) + s
+}
+
+// Pads `s` on the right with spaces up to `width` bytes.
+fn pad_right(s: str, width: i64) -> str {
+    if len(s) >= width { return s }
+    return s + repeat(" ", width - len(s))
+}
+
+// Replaces every occurrence of `from` with `to`.
+fn replace(s: str, from: str, to: str) -> str {
+    return join(split(s, from), to)
+}
+
+// Number of non-overlapping occurrences of `sub` in `s`.
+fn count(s: str, sub: str) -> i64 {
+    return len(split(s, sub)) - 1
+}
+
+// True if every byte is an ASCII digit (and s is non-empty).
+fn is_digits(s: str) -> bool {
+    if len(s) == 0 { return false }
+    for b in s { if b < '0' || b > '9' { return false } }
+    return true
+}
+
+// Formats a float with exactly `places` digits after the point.
+fn fixed(x: f64, places: i64) -> str {
+    var scale = 1.0
+    for i in 0..places { scale *= 10.0 }
+    let neg = x < 0.0
+    let v = round(abs(x) * scale)
+    let whole = floor(v / scale) as i64
+    var frac = to_str((v - (whole as f64) * scale) as i64)
+    while len(frac) < places { frac = "0" + frac }
+    var out = to_str(whole)
+    if places > 0 { out += "." + frac }
+    if neg && v != 0.0 { out = "-" + out }
+    return out
+}

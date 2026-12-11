@@ -1,0 +1,51 @@
+// Conway's Game of Life on a wrapping 40x20 board (glider + blinker).
+const W = 40
+const H = 20
+
+fn step(g: [bool]) -> [bool] {
+    var next = [false; W * H]
+    for y in 0..H {
+        for x in 0..W {
+            var n = 0
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 { continue }
+                    let xx = (x + dx + W) % W
+                    let yy = (y + dy + H) % H
+                    if g[yy * W + xx] { n += 1 }
+                }
+            }
+            let alive = g[y * W + x]
+            next[y * W + x] = n == 3 || (alive && n == 2)
+        }
+    }
+    return next
+}
+
+fn show(g: [bool]) {
+    for y in 0..H {
+        var row = ""
+        for x in 0..W { row += if_str(g[y * W + x], "#", ".") }
+        println(row)
+    }
+}
+
+fn if_str(c: bool, a: str, b: str) -> str {
+    if c { return a }
+    return b
+}
+
+fn main() {
+    var g = [false; W * H]
+    // glider
+    g[0 * W + 1] = true
+    g[1 * W + 2] = true
+    g[2 * W + 0] = true
+    g[2 * W + 1] = true
+    g[2 * W + 2] = true
+    // blinker
+    for x in 20..23 { g[10 * W + x] = true }
+    for gen in 0..30 { g = step(g) }
+    println("after 30 generations:")
+    show(g)
+}

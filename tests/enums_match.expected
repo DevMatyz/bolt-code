@@ -1,0 +1,22 @@
+Circle(1.0) -> 3.0
+Rect(2.0, 3.5) -> 7.0
+Tri(3.0, 4.0, 5.0) -> 6.0
+Empty -> 0.0
+total = 3.0
+zero small digit the limit negative (-5) big 
+Green true true
+Item { name: "lamp", color: Blue }
+2 1
+Red Circle(0.0)
+42 Group([Num(1), Op("+"), Group([Num(2), Num(39)])])
+1 2 0 lower digit upper other 
+yes
+unit-wide rect, height 1.0
+odd 200 1
+Bolt has 42 items, pi ~ 3.14, {literal braces}
+[Bolt    ] [    Bolt] [  Bolt  ] [**Bolt***]
+[   42] [42   ] [00042] [-00042] [2a] [FF] [101] [10] [ff]
+[   3.142] [3.141593e+00] [3.1e+00] [inf] [5.250]
+Rect(2.0, 3.5) | [1, 2, 3] | Item { name: "lamp", color: Blue } | 3 | gt
+0 Bolt 4
+[1.5, 2.0] / Blue / Item { name: "lamp", color: Blue } 56

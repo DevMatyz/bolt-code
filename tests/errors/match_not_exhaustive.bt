@@ -1,0 +1,4 @@
+enum C { R, G, B }
+fn main() { let c = C.R
+ match c { R => println(1)
+ G => println(2) } }

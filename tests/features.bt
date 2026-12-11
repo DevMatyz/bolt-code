@@ -1,0 +1,108 @@
+// exercises most language features
+struct Point { x: f64, y: f64 }
+struct Player {
+    name: str
+    pos: Point
+    scores: [i64]
+}
+
+const N = 10
+const PI: f64 = 3.141592653589793
+const GREETING = "hi"
+
+fn add(a: i64, b: i64) -> i64 { return a + b }
+
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn dist(p: Point) -> f64 { return sqrt(p.x * p.x + p.y * p.y) }
+
+fn scale(var p: Point, k: f64) -> Point {
+    p.x *= k
+    p.y *= k
+    return p
+}
+
+fn sum(xs: [i64]) -> i64 {
+    var s = 0
+    for x in xs { s += x }
+    return s
+}
+
+fn classify(n: i64) -> str {
+    if n < 0 { return "neg" } else if n == 0 { return "zero" } else { return "pos" }
+}
+
+fn main() {
+    println("add: ", add(2, 3), " fib: ", fib(20))
+    let p = Point { x: 3.0, y: 4.0 }
+    println("dist: ", dist(p), " method: ", p.dist())
+    println(scale(p, 2.0))
+    var pl = Player { name: "ann", pos: p }
+    push(pl.scores, 5)
+    pl.scores.push(7)
+    pl.pos.x = 1.5
+    println(pl)
+    var xs = [1, 2, 3]
+    xs.push(4)
+    println(xs, " len=", len(xs), " sum=", sum(xs))
+    var grid = [[0; 3]; 2]
+    grid[1][2] = 9
+    println(grid)
+    var b: u8 = 250
+    b += 10
+    println("u8 wrap: ", b)
+    let small: i32 = 7
+    println(small * 3, " ", small as f64 / 2.0, " ", 17 % 5, " ", -7 / 2)
+    println(classify(-3), classify(0), classify(N))
+    var total = 0
+    for i in 0..N { total += i }
+    for i in 0..=N step 5 { print(i, " ") }
+    println("total ", total)
+    var w = 0
+    while true {
+        w += 1
+        if w == 3 { continue }
+        if w > 5 { break }
+    }
+    loop { w += 10; if w > 50 { break } }
+    println("w=", w)
+    var m: {str: i64} = {}
+    m["a"] = 1
+    m["b"] += 5
+    m["a"] += 1
+    println(m["a"], " ", m["b"], " ", m["zzz"], " has a? ", has(m, "a"), " len ", len(m))
+    remove(m, "a")
+    println("after remove: ", m, " ", has(m, "a"))
+    let sq = {1: 1, 2: 4, 3: 9}
+    var ks = keys(sq)
+    sort(ks)
+    println("keys ", ks)
+    for k, v in sq { total += k * v }
+    let s = "Hello, " + "World"
+    println(s, " ", len(s), " ", s[0], " ", substr(s, 7, 12), " ", upper(s), " ", find(s, "World"))
+    let parts = split("a,b,c", ",")
+    println(parts, " ", join(parts, "-"), " ", trim("  x  "), "|")
+    println(to_str(42) + "!", " ", parse_i64("123") + 1, " ", parse_f64("2.5") * 2.0)
+    println(1.0 / 3.0, " ", 0.1 + 0.2, " ", 1e21, " ", 2.0, " ", PI)
+    println(min(3, 9), " ", max(2.5, 1.0), " ", abs(-4), " ", pow(2.0, 10.0))
+    println(GREETING, " ", 'A', " ", chr('A' + 1), " ", true && !false, " ", 0xff, " ", 1 << 40)
+    var fs = [3.5, 1.25, 2.0]
+    sort(fs)
+    println(fs, " ", pop(fs), " ", fs)
+    var words = ["pear", "apple", "fig"]
+    sort(words)
+    println(words)
+    for i, c in "hey" { print(i, ":", chr(c), " ") }
+    println()
+    var cs = copy(xs)
+    cs[0] = 100
+    println(xs[0], " ", cs[0])
+    assert(len(xs) == 4, "len should be 4")
+    let big: u64 = 18446744073709551615
+    println(big, " ", big + 1)
+    let f32v: f32 = 1.5
+    println(f32v * 2.0, " ", (10 as u8) - (20 as u8))
+}

@@ -1,0 +1,70 @@
+struct Node { value: i64, children: [i64] }
+struct Stats { count: i64, total: f64 }
+
+fn build_tree(n: i64) -> [Node] {
+    var nodes: [Node] = []
+    for i in 0..n {
+        nodes.push(Node { value: i * 10 })
+        if i > 0 { nodes[(i - 1) / 2].children.push(i) }
+    }
+    return nodes
+}
+
+fn tree_sum(nodes: [Node], at: i64) -> i64 {
+    var s = nodes[at].value
+    for c in nodes[at].children { s += tree_sum(nodes, c) }
+    return s
+}
+
+fn find_first(xs: [i64], target: i64) -> i64 {
+    for i, x in xs {
+        if x == target { return i }
+    }
+    return -1
+}
+
+fn group(words: [str]) -> {i64: [str]} {
+    var g: {i64: [str]} = {}
+    for w in words {
+        if !has(g, len(w)) { g[len(w)] = [] }
+        g[len(w)].push(w)
+    }
+    return g
+}
+
+fn main() {
+    let t = build_tree(7)
+    println(tree_sum(t, 0), " ", t[0])
+    println(find_first([4, 8, 15, 16], 15), " ", find_first([1], 9))
+    let g = group(["a", "bb", "cc", "d", "eee"])
+    var ks = keys(g)
+    sort(ks)
+    for k in ks { println(k, " -> ", g[k]) }
+    var stats: {str: Stats} = {}
+    stats["x"].count += 2
+    stats["x"].total += 1.5
+    println(stats)
+    let x = 1
+    if true {
+        let x = x + 1
+        println("shadow ", x)
+    }
+    println("outer ", x)
+    var mats = [[1.5; 2]; 2]
+    mats[1][0] = -2.0
+    println(mats, " ", len(mats[0]))
+    var maps: [{str: bool}] = []
+    maps.push({"on": true})
+    println(maps[0]["on"], maps[0]["off"])
+    var total: i64 = 0
+    var i = 0
+    while i < 10 { i += 1; if i % 2 == 0 { continue }; total += i }
+    println(total)
+    let neg: i64 = -9223372036854775807 - 1
+    println(neg, " ", abs(-3.5), " ", min(-1, -2), " ", 7 / -2, " ", -7 % 3)
+    var bytes: [u8] = []
+    for b in "AZ" { bytes.push(b + 1) }
+    println(bytes)
+    let e: [str] = []
+    println(e, " ", len(e), " ", join(e, ","), "|")
+}

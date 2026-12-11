@@ -1,0 +1,42 @@
+// Using every CPU core with `par for`.
+//   bolt run examples/parallel.bt
+//   BOLT_THREADS=1 bolt run examples/parallel.bt     (force one thread to compare)
+
+fn is_prime(n: i64) -> bool {
+    if n < 2 { return false }
+    var d = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    return true
+}
+
+fn main() {
+    let n = 3_000_000
+
+    // 1. sequential
+    let t0 = clock_ns()
+    var count_seq = 0
+    for i in 0..n {
+        if is_prime(i) { count_seq += 1 }
+    }
+    let seq_ms = (clock_ns() - t0) / 1_000_000
+
+    // 2. parallel: same loop, one keyword. `count += 1` is detected as a reduction:
+    //    each thread counts privately and the totals are added up after the loop.
+    let t1 = clock_ns()
+    var count_par = 0
+    par for i in 0..n {
+        if is_prime(i) { count_par += 1 }
+    }
+    let par_ms = (clock_ns() - t1) / 1_000_000
+
+    println("primes below ", n, ": ", count_seq, " (sequential, ", seq_ms, " ms)")
+    println("primes below ", n, ": ", count_par, " (par for on ", threads(), " threads, ", par_ms, " ms)")
+
+    // 3. writing results into an array: every iteration owns its own slot
+    var squares = [0; 10]
+    par for i in 0..10 { squares[i] = i * i }
+    println(squares)
+}

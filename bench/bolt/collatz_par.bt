@@ -1,0 +1,21 @@
+// longest Collatz chain below 10 million (uneven work per number)
+fn steps(start: i64) -> i64 {
+    var n = start
+    var s = 0
+    while n != 1 {
+        if n % 2 == 0 { n = n / 2 } else { n = 3 * n + 1 }
+        s += 1
+    }
+    return s
+}
+
+fn main() {
+    var best = 0
+    var total = 0
+    par for i in 1..10_000_000 {
+        let s = steps(i)
+        best = max(best, s)
+        total += s
+    }
+    println(best, " ", total)
+}

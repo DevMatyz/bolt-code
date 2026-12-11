@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""bolt - command line driver for the Bolt programming language."""
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "compiler"))
+from boltc import BoltError, VERSION, compile_to_c  # noqa: E402
+
+USAGE = f"""Bolt {VERSION} - a fast, simple compiled language
+
+usage:
+  bolt run   <file.bt> [--safe] [--fast-math] [-- program args...]   compile & run
+  bolt build <file.bt> [-o out] [--safe] [--fast-math] [--portable]  compile to a native binary
+  bolt test  <file.bt> [name-filter]                                 run the file's test_ functions
+  bolt check <file.bt>                                               type-check only
+  bolt emit-c <file.bt> [--safe]                                     print the generated C
+  bolt version
+
+flags:
+  --safe       add bounds checks on array/string indexing and division-by-zero checks
+  --fast-math  allow float reassociation (faster numeric loops, slightly different rounding)
+  --portable   do not tune for this CPU (-march=native is the default)
+  -l<lib>      link a C library (for extern fn), e.g. -lsqlite3
+  --cc <cc>    choose the C backend compiler, e.g. --cc gcc or --cc "zig cc"
+               (default: $BOLT_CC, else the newest clang found, else gcc)
+"""
+
+CACHE = os.path.join(os.path.expanduser("~"), ".cache", "bolt")
+
+
+def clang_version(cmd):
+    """Major clang version of a compiler command (0 for gcc/unknown), cached by binary + mtime."""
+    exe = shutil.which(cmd[0]) or cmd[0]
+    try:
+        key = f"{os.path.realpath(exe)} {' '.join(cmd[1:])}|{os.stat(exe).st_mtime_ns}"
+    except OSError:
+        return 0
+    path = os.path.join(CACHE, "cc-versions.json")
+    try:
+        with open(path) as f:
+            db = json.load(f)
+    except (OSError, ValueError):
+        db = {}
+    if key not in db:
+        try:
+            out = subprocess.run(cmd + ["--version"], capture_output=True, text=True, timeout=60).stdout
+            m = re.search(r"clang version (\d+)", out)
+            db[key] = int(m.group(1)) if m else 0
+        except (OSError, subprocess.SubprocessError):
+            db[key] = 0
+        os.makedirs(CACHE, exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(db, f)
+        os.replace(path + ".tmp", path)
+    return db[key]
+
+
+def find_cc(explicit):
+    """The C compilers to try, best first. An explicit choice (--cc or $BOLT_CC) is used alone.
+    Otherwise every clang found is ranked newest first (clang-NN and clang on PATH, plus the clang
+    inside the `ziglang` pip package if installed), then gcc and cc. Newer LLVM versions generate
+    noticeably better code for some loops, so the newest one wins."""
+    choice = explicit or os.environ.get("BOLT_CC")
+    if choice:
+        return [shlex.split(choice)]
+    clangs, seen = [], set()
+    names = {"clang"}
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        try:
+            names.update(f for f in os.listdir(d) if re.fullmatch(r"clang-\d+", f))
+        except OSError:
+            pass
+    for n in sorted(names):
+        exe = shutil.which(n)
+        if exe and os.path.realpath(exe) not in seen:
+            seen.add(os.path.realpath(exe))
+            clangs.append([n])
+    spec = importlib.util.find_spec("ziglang")
+    if spec and spec.submodule_search_locations:
+        zig = os.path.join(list(spec.submodule_search_locations)[0], "zig")
+        if os.access(zig, os.X_OK):
+            clangs.append([zig, "cc"])
+    clangs.sort(key=clang_version, reverse=True)
+    found = clangs + [[c] for c in ("gcc", "cc") if shutil.which(c)]
+    if not found:
+        sys.exit("bolt: no C compiler found (install clang or gcc)")
+    return found
+
+
+def cc_flags(opts):
+    f = ["-O3", "-std=gnu11", "-fwrapv", "-fno-math-errno", "-ffp-contract=off", "-w"]
+    if not opts["portable"]:
+        f.append("-march=native")
+    if opts["fast_math"]:
+        f.append("-ffast-math")
+    return f
+
+
+def build(src, out, opts):
+    try:
+        c = compile_to_c(src, checked=opts["safe"], test=opts.get("test", False))
+    except BoltError as e:
+        print(e.render(), file=sys.stderr)
+        sys.exit(1)
+    ccs = find_cc(opts["cc"])
+    flags = cc_flags(opts)
+    os.makedirs(CACHE, exist_ok=True)
+    key = hashlib.sha256((c + " ".join(ccs[0] + flags + opts["libs"])).encode()).hexdigest()[:20]
+    cfile = os.path.join(CACHE, key + ".c")
+    binary = os.path.join(CACHE, key + ".bin")
+    if not os.path.exists(binary):
+        with open(cfile, "w") as f:
+            f.write(c)
+        first_err = None
+        for cc in ccs:      # if the preferred compiler fails, fall back to the next one found
+            r = subprocess.run([*cc, *flags, "-o", binary + ".tmp", cfile, "-lm", "-pthread", *opts["libs"]],
+                               capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            first_err = first_err or r.stderr
+        else:
+            hint = ("If you declared an 'extern fn', check its parameter/return types match the C function "
+                    "and that the library is linked with -l<lib>.\n") if "extern" in c.split("/* ===== user code")[-1] else ""
+            print("bolt: the C backend failed.\n" + hint + first_err[-3000:],
+                  file=sys.stderr)
+            sys.exit(2)
+        os.replace(binary + ".tmp", binary)
+    if out:
+        shutil.copyfile(binary, out)
+        os.chmod(out, 0o755)
+    return binary
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd in ("version", "--version", "-V"):
+        print(f"bolt {VERSION}")
+        cc = find_cc(None)[0]
+        v = clang_version(cc)
+        print(f"C backend: {' '.join(cc)}" + (f" (clang {v})" if v else ""))
+        return 0
+    prog_args = []
+    if "--" in rest:
+        i = rest.index("--")
+        rest, prog_args = rest[:i], rest[i + 1:]
+    opts = {"safe": False, "fast_math": False, "portable": False, "cc": None, "libs": []}
+    out, files = None, []
+    it = iter(rest)
+    for a in it:
+        if a == "--safe":
+            opts["safe"] = True
+        elif a == "--fast-math":
+            opts["fast_math"] = True
+        elif a == "--portable":
+            opts["portable"] = True
+        elif a == "--cc":
+            opts["cc"] = next(it, None)
+        elif a == "-o":
+            out = next(it, None)
+        elif a.startswith("-l") and len(a) > 2:
+            opts["libs"].append(a)
+        elif a.startswith("-"):
+            print(f"bolt: unknown flag {a}\n\n{USAGE}", file=sys.stderr)
+            return 2
+        else:
+            files.append(a)
+    if cmd in ("run", "test") and len(files) > 1:
+        files, prog_args = files[:1], files[1:] + prog_args
+    if len(files) != 1:
+        print(f"bolt: expected one source file\n\n{USAGE}", file=sys.stderr)
+        return 2
+    src = files[0]
+    if cmd == "check":
+        try:
+            compile_to_c(src)
+        except BoltError as e:
+            print(e.render(), file=sys.stderr)
+            return 1
+        print(f"{src}: ok")
+        return 0
+    if cmd == "emit-c":
+        try:
+            sys.stdout.write(compile_to_c(src, checked=opts["safe"]))
+        except BoltError as e:
+            print(e.render(), file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "build":
+        out = out or os.path.splitext(os.path.basename(src))[0]
+        build(src, out, opts)
+        return 0
+    if cmd == "test":                     # tests always run with bounds and division checks
+        opts["safe"], opts["test"] = True, True
+        binary = build(src, None, opts)
+        sys.stdout.flush()
+        os.execv(binary, [os.path.splitext(os.path.basename(src))[0], *prog_args])
+    if cmd == "run":
+        binary = build(src, None, opts)
+        sys.stdout.flush()
+        os.execv(binary, [os.path.splitext(os.path.basename(src))[0], *prog_args])
+    print(f"bolt: unknown command '{cmd}'\n\n{USAGE}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

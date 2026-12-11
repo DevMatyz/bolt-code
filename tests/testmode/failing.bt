@@ -1,0 +1,2 @@
+fn test_ok() { assert(1 + 1 == 2) }
+fn test_fails() { assert(1 + 1 == 3) }

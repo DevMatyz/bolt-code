@@ -1,0 +1,136 @@
+// Arrays whose length is known at compile time get special treatment (constant len(),
+// unrolled loops, inlined helpers, stack storage). These checks make sure the results are
+// exactly the same as for ordinary arrays, and that arrays which escape or change size are
+// left alone.
+
+struct P { x: f64, y: f64 }
+
+const N = 4
+
+fn total(a: [i64]) -> i64 {
+    var s = 0
+    for i in 0..len(a) { s += a[i] }
+    return s
+}
+
+fn scale(a: [f64], k: f64) {
+    for i in 0..len(a) { a[i] *= k }
+}
+
+fn sum_rec(a: [i64], i: i64) -> i64 {
+    if i == len(a) { return 0 }
+    return a[i] + sum_rec(a, i + 1)
+}
+
+fn dot(u: [f64], v: [f64]) -> f64 {   // only ever called with length-3 arrays
+    var s = 0.0
+    for i in 0..len(u) { s += u[i] * v[i] }
+    return s
+}
+
+fn make() -> [i64] {
+    let r = [7, 8, 9]          // returned: must live on the heap
+    return r
+}
+
+fn grow(a: [i64]) {
+    push(a, 99)                // resizes: callers' arrays must not be treated as fixed
+}
+
+fn backwards(a: [i64]) -> i64 {
+    var s = 0
+    for i in 0..=len(a) - 1 { s = s * 10 + a[len(a) - 1 - i] }
+    return s
+}
+
+struct Holder { items: [i64] }
+
+fn main() {
+    // literal arrays, passed to functions with the same and with different lengths
+    let a = [1, 2, 3, 4]
+    let b = [10, 20, 30, 40]
+    let c = [5, 6]
+    println(total(a), " ", total(b), " ", total(c), " ", len(a), " ", len(c))
+    println(sum_rec(a, 0), " ", sum_rec(c, 0))
+    println(backwards(a), " ", backwards(c))
+    let u = [1.0, 2.0, 3.0]
+    let v = [4.0, 5.0, 6.5]
+    println(dot(u, v), " ", dot(v, v))
+
+    // fill literals: zero, simple value, constant count, per-element nested arrays
+    var z = [0.0; N]
+    let o = [1.5; 3]
+    var g = [[0; 2]; 3]
+    g[1][0] = 5
+    scale(z, 2.0)
+    println(z, " ", o, " ", g)
+    var w = [2.0; N + 1]
+    scale(w, 1.5)
+    println(w, " ", len(w))
+
+    // structs in a fixed array, updated in place
+    var ps = [P { x: 1.0, y: 2.0 }, P { x: 3.0, y: 4.0 }, P { x: 5.0, y: 6.0 }]
+    for i in 0..len(ps) {
+        for j in i + 1..len(ps) {
+            ps[i].x += ps[j].y
+            ps[j].y -= ps[i].x
+        }
+    }
+    for p in ps { print(p.x, ",", p.y, " ") }
+    println()
+    for i, p in ps { print(i, "=", p.x, " ") }
+    println()
+
+    // sort / reverse / copy / last work in place without changing the length
+    var s = [5, 3, 9, 1, 7]
+    sort(s)
+    let t = copy(s)
+    reverse(s)
+    push(t, 100)
+    println(s, " ", t, " ", last(s), " ", len(t))
+
+    // shadowing: the new array is built from the old one of the same name
+    let d = [1, 2, 3]
+    if true {
+        let d = [d[2], d[1], d[0], 0]
+        println(d, " ", len(d))
+    }
+    println(d, " ", len(d))
+
+    // arrays created in a loop are fresh every iteration
+    var acc = 0
+    for k in 0..3 {
+        var tmp = [k; 3]
+        tmp[0] += 1
+        acc += total(tmp)
+    }
+    println(acc)
+
+    // escaping or resized arrays keep heap semantics
+    let m = make()
+    var e = [1, 2, 3]
+    grow(e)
+    let alias = e
+    alias[0] = 42
+    let h = Holder { items: [4, 5, 6] }
+    push(h.items, 7)
+    var r = [1, 2]
+    r = [3, 4, 5]
+    println(m, " ", e, " ", len(e), " ", h.items, " ", r, " ", len(r))
+
+    // shared with a parallel loop
+    let weights = [1, 10, 100, 1000]
+    var out = [0; 8]
+    par for i in 0..8 {
+        var v = 0
+        for j in 0..len(weights) { v += weights[j] * (i + j) }
+        out[i] = v
+    }
+    println(out)
+
+    // inclusive and offset ranges with constant bounds
+    var q = 0
+    for i in 2..=6 { q = q * 10 + i }
+    for i in -2..2 { q += i }
+    println(q)
+}

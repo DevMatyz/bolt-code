@@ -1,0 +1,6 @@
+import "strings"
+fn main() {
+    println("[", pad_left("7", 3), "] [", pad_right("ab", 4), "]")
+    println(replace("a-b-c", "-", "+"), " ", count("banana", "an"), " ", is_digits("123"), is_digits("1a"))
+    println(fixed(3.14159, 2), " ", fixed(-0.5, 3), " ", fixed(2.0, 0), " ", fixed(0.05, 1))
+}

@@ -1,0 +1,138 @@
+// A calculator: tokenizes and evaluates arithmetic with + - * / ^, parentheses and unary minus.
+// Shows enums with values, match, f-strings, and built-in tests.
+//
+//   bolt run examples/calc.bt                    evaluates some sample expressions
+//   bolt run examples/calc.bt "2 * (3 + 4)"      evaluates your own
+//   bolt test examples/calc.bt                   runs the test_ functions at the bottom
+
+enum Token {
+    Num(f64),
+    Op(u8),          // + - * / ^, and ~ for unary minus
+    LParen,
+    RParen,
+}
+
+fn tokenize(s: str) -> [Token] {
+    var out: [Token] = []
+    var i = 0
+    while i < len(s) {
+        let c = s[i]
+        // a '-' is unary when nothing that produces a value comes right before it
+        let prev_is_value = if len(out) == 0 { false } else {
+            match last(out) { Num(_) => true, RParen => true, _ => false }
+        }
+        match c {
+            ' ' | '\t' => i += 1
+            '0'..='9' | '.' => {
+                var j = i
+                while j < len(s) && (s[j] >= '0' && s[j] <= '9' || s[j] == '.') { j += 1 }
+                push(out, Token.Num(parse_f64(substr(s, i, j))))
+                i = j
+            }
+            '-' if !prev_is_value => { push(out, Token.Op('~')); i += 1 }
+            '+' | '-' | '*' | '/' | '^' => { push(out, Token.Op(c)); i += 1 }
+            '(' => { push(out, Token.LParen); i += 1 }
+            ')' => { push(out, Token.RParen); i += 1 }
+            _ => panic(f"unexpected character '{chr(c)}' at position {i}")
+        }
+    }
+    return out
+}
+
+fn prec(op: u8) -> i64 {
+    return match op { '+' | '-' => 1, '*' | '/' => 2, '~' => 3, '^' => 4, _ => 0 }
+}
+
+// should the operator on top of the stack be applied before pushing `op`?
+fn binds_first(top: u8, op: u8) -> bool {
+    return match op {
+        '~' => false,                          // prefix: nothing to its left yet
+        '^' => prec(top) > prec(op),           // right-associative: 2^3^2 = 2^(3^2)
+        _ => prec(top) >= prec(op),
+    }
+}
+
+fn apply(vals: [f64], op: u8) {
+    if len(vals) < (if op == '~' { 1 } else { 2 }) { panic("missing a number") }
+    let b = pop(vals)
+    if op == '~' {
+        push(vals, -b)
+        return
+    }
+    let a = pop(vals)
+    push(vals, match op {
+        '+' => a + b,
+        '-' => a - b,
+        '*' => a * b,
+        '/' => a / b,
+        _ => pow(a, b),
+    })
+}
+
+// shunting-yard: numbers go on one stack, operators wait on another until it is their turn
+fn eval(expr: str) -> f64 {
+    var vals: [f64] = []
+    var ops: [u8] = []
+    for t in tokenize(expr) {
+        match t {
+            Num(x) => push(vals, x)
+            LParen => push(ops, '(')
+            RParen => {
+                while len(ops) > 0 && last(ops) != '(' { apply(vals, pop(ops)) }
+                if len(ops) == 0 { panic("unbalanced ')'") }
+                pop(ops)
+            }
+            Op(o) => {
+                while len(ops) > 0 && last(ops) != '(' && binds_first(last(ops), o) { apply(vals, pop(ops)) }
+                push(ops, o)
+            }
+        }
+    }
+    while len(ops) > 0 {
+        let o = pop(ops)
+        if o == '(' { panic("unbalanced '('") }
+        apply(vals, o)
+    }
+    if len(vals) != 1 { panic("malformed expression") }
+    return vals[0]
+}
+
+fn main() {
+    let argv = args()                   // argv[0] is the program name
+    var exprs: [str] = []
+    for i in 1..len(argv) { push(exprs, argv[i]) }
+    if len(exprs) == 0 {
+        exprs = ["1 + 2 * 3", "(1 + 2) * 3", "2 ^ 3 ^ 2", "-2 ^ 2", "2 * -3", "10 / 4", "1.5 * (2 - 0.5)"]
+    }
+    for e in exprs {
+        println(f"{e:>18}  =  {eval(e)}")
+    }
+}
+
+// ---- tests: bolt test examples/calc.bt
+
+fn test_precedence() {
+    assert(eval("1 + 2 * 3") == 7.0)
+    assert(eval("8 / 4 / 2") == 1.0)          // left-associative
+}
+
+fn test_parentheses() {
+    assert(eval("(1 + 2) * 3") == 9.0)
+    assert(eval("((2))") == 2.0)
+}
+
+fn test_power() {
+    assert(eval("2 ^ 3 ^ 2") == 512.0)        // right-associative
+    assert(eval("-2 ^ 2") == -4.0)            // like math: -(2^2)
+    assert(eval("2 ^ -1") == 0.5)
+}
+
+fn test_unary_minus() {
+    assert(eval("-3 + 5") == 2.0)
+    assert(eval("2 * -3") == -6.0)
+    assert(eval("-(1 + 1)") == -2.0)
+}
+
+fn test_tokens() {
+    assert(to_str(tokenize("1+(2)")) == "[Num(1.0), Op(43), LParen, Num(2.0), RParen]")
+}

@@ -1,0 +1,17 @@
+// A small module: imported by examples/geometry/main.bt
+struct Vec2 { x: f64, y: f64 }
+
+fn vec2(x: f64, y: f64) -> Vec2 { return Vec2 { x: x, y: y } }
+fn add(a: Vec2, b: Vec2) -> Vec2 { return Vec2 { x: a.x + b.x, y: a.y + b.y } }
+fn length(v: Vec2) -> f64 { return sqrt(v.x * v.x + v.y * v.y) }
+
+fn polygon_area(pts: [Vec2]) -> f64 {
+    var area = 0.0
+    let n = len(pts)
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        area += a.x * b.y - b.x * a.y
+    }
+    return abs(area) / 2.0
+}

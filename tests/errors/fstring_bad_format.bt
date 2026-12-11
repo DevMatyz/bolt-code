@@ -1,0 +1,2 @@
+fn main() { let x = 5
+ println(f"{x:.2}") }

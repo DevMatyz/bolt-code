@@ -1,0 +1,21 @@
+// Interactive number guessing game.
+fn main() {
+    seed(clock_ns() as u64)
+    let secret = rand_int(1, 101)
+    println("I'm thinking of a number between 1 and 100.")
+    var tries = 0
+    loop {
+        print("your guess: ")
+        let line = trim(read_line())
+        if eof() { println(); return }
+        if len(line) == 0 { continue }
+        let g = parse_i64(line)
+        tries += 1
+        if g < secret { println("higher") }
+        else if g > secret { println("lower") }
+        else {
+            println("correct! you needed ", tries, " tries")
+            return
+        }
+    }
+}
