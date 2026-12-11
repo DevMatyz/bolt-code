@@ -9,7 +9,7 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 
 # =============================================================================
@@ -4318,9 +4318,11 @@ class Gen:
         # ---- operating system and network (see docs/reference.md#system-and-network)
         simple = {   # name: (C function, parameter types, return type)
             "time_unix": ("bt_time_unix", [], "i64"),
+            "os_name": ("bt_os_name", [], "str"),
             "sleep_ms": ("bt_sleep_ms", ["i64"], "void"),
             "getenv": ("bt_getenv", ["str"], "str"),
             "file_exists": ("bt_file_exists", ["str"], "bool"),
+            "remove_file": ("bt_remove_file", ["str"], "bool"),
             "shell": ("bt_shell", ["str"], "i64"),
             "shell_output": ("bt_shell_output", ["str"], "str"),
             "tcp_connect": ("bt_tcp_connect", ["str", "i64"], "i64"),

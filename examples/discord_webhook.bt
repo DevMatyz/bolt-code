@@ -1,0 +1,43 @@
+// Post a message to a Discord channel through a webhook.
+//
+// 1. In Discord: Server Settings > Integrations > Webhooks > New Webhook > Copy Webhook URL.
+// 2. Linux/macOS:  export DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..."
+//    Windows:      set DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
+// 3. bolt run examples/discord_webhook.bt -- "Hello from Bolt!"
+import "http"
+import "json"
+
+fn main() {
+    let url = getenv("DISCORD_WEBHOOK_URL")
+    if len(url) == 0 {
+        eprintln("set DISCORD_WEBHOOK_URL to your webhook's URL first (see the top of this file)")
+        exit(1)
+    }
+    let a = args()
+    let text = if len(a) > 1 { join(substr_args(a), " ") } else { "Hello from Bolt ⚡" }
+
+    var embed = json_obj()
+    embed = json_add_str(embed, "title", "Sent by a Bolt program")
+    embed = json_add_str(embed, "description", f"Running on {os_name()}, compiled to native code.")
+    embed = json_add_i64(embed, "color", 0xF5B800)
+
+    var msg = json_obj()
+    msg = json_add_str(msg, "username", "Bolt")
+    msg = json_add_str(msg, "content", text)
+    msg = json_add_raw(msg, "embeds", json_array([json_end(embed)]))
+
+    let r = http_post_json(url, json_end(msg), [])
+    if r.status == 200 || r.status == 204 {
+        println("sent!")
+    } else {
+        eprintln("Discord answered " + to_str(r.status) + ": " + r.body)
+        exit(1)
+    }
+}
+
+// The program's arguments without the program name.
+fn substr_args(a: [str]) -> [str] {
+    var out: [str] = []
+    for i in 1..len(a) { out.push(a[i]) }
+    return out
+}

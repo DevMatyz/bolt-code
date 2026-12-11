@@ -1,0 +1,23 @@
+// lib/json.bt: reading nested values, escapes, unicode, and building objects
+import "json"
+fn main() {
+    let msg = "{\"id\": \"1234567890123\", \"author\": {\"name\": \"ann \\\"the\\\" dev\", \"bot\": false}, \"tags\": [1, {\"x\": [2,3]}, \"s,]\"], \"n\": -12.5e1, \"u\": \"caf\\u00e9 \\ud83d\\ude00\", \"z\": null}"
+    println(json_str(json_get(msg, "id")))
+    println(json_i64(json_get(msg, "id")))
+    println(json_str(json_get(json_get(msg, "author"), "name")))
+    println(json_bool(json_get(json_get(msg, "author"), "bot")))
+    let tags = json_items(json_get(msg, "tags"))
+    println(len(tags), " ", tags)
+    println(json_f64(json_get(msg, "n")))
+    println(json_str(json_get(msg, "u")))
+    println(json_is_null(json_get(msg, "z")), " ", json_is_null(json_get(msg, "missing")))
+    println(json_get(json_get(msg, "author"), "x") == "")
+    var o = json_obj()
+    o = json_add_str(o, "content", "hi \"there\"\n\tok\x01")
+    o = json_add_i64(o, "count", 3)
+    o = json_add_bool(o, "tts", false)
+    o = json_add_raw(o, "list", json_array(["1", json_quote("a")]))
+    let j = json_end(o)
+    println(j)
+    println(json_str(json_get(j, "content")) == "hi \"there\"\n\tok\x01")
+}

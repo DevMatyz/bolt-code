@@ -7,6 +7,7 @@ Signature notation: `T` is any element type, `K`/`V` are map key/value types, an
 
 - [Output](#output) · [Input & files](#input--files) · [Arrays](#arrays) · [Maps](#maps) · [Strings](#strings)
 - [Conversions](#conversions) · [Math](#math) · [Random](#random) · [Time](#time) · [Parallelism](#parallelism) · [Program control](#program-control)
+- [System](#system) · [Network (TCP)](#network-tcp) · [Library modules: json, http, strings](#library-modules)
 
 ---
 
@@ -130,6 +131,8 @@ Fast xorshift64* generator, one per thread. It is **not** cryptographically secu
 | Function | Returns | Description |
 |---|---|---|
 | `clock_ns()` | `i64` | Monotonic clock in nanoseconds. Use differences for timing. |
+| `time_unix()` | `i64` | Wall-clock time: seconds since 1970-01-01 UTC. |
+| `sleep_ms(ms: i64)` | — | Pause the current thread for `ms` milliseconds. |
 
 ## Parallelism
 
@@ -152,3 +155,94 @@ println("took ", (clock_ns() - t0) as f64 / 1e6, " ms")
 | `assert(cond: bool)` / `assert(cond, msg: str)` | Panic if `cond` is false. Always checked, in every build mode. `bolt test` runs functions named `test_...` that use it ([guide](guide.md#19-testing-bolt-test)). |
 | `panic(msg: str)` | Print `panic (line N): msg` to stderr and exit with status 101. |
 | `exit(code: i64)` | Flush output and exit immediately. |
+
+## System
+
+These work the same on Linux, macOS and Windows.
+
+| Function | Returns | Description |
+|---|---|---|
+| `os_name()` | `str` | `"linux"`, `"macos"`, `"windows"` (or `"unix"` for other systems). |
+| `getenv(name: str)` | `str` | An environment variable's value, or `""` if it isn't set. |
+| `file_exists(path: str)` | `bool` | Whether a file or folder exists. |
+| `remove_file(path: str)` | `bool` | Delete a file. Returns whether it worked. |
+| `shell(cmd: str)` | `i64` | Run a command with the system shell (`sh`, or `cmd.exe` on Windows) and return its exit code. Its output goes straight to the terminal. |
+| `shell_output(cmd: str)` | `str` | Run a command and return what it printed to standard output. |
+
+`shell` and `shell_output` hand `cmd` to the shell as it is, so never build a command from text a user typed
+without quoting it. The `http` module avoids this by passing everything to `curl` through a file.
+
+## Network (TCP)
+
+Sockets are plain `i64` handles; `-1` means the call failed. Calls block until they can finish.
+
+| Function | Returns | Description |
+|---|---|---|
+| `tcp_listen(port: i64)` | `i64` | A server socket listening on every interface. |
+| `tcp_accept(server: i64)` | `i64` | Wait for the next client and return its connection. |
+| `tcp_connect(host: str, port: i64)` | `i64` | Connect to a server by name or address (IPv4 or IPv6). |
+| `tcp_send(sock: i64, data: str)` | `i64` | Send all of `data`. Returns the bytes sent, or `-1`. |
+| `tcp_recv(sock: i64, max: i64)` | `str` | Receive up to `max` bytes: whatever has arrived, at least one byte. `""` when the other side has closed the connection. |
+| `tcp_close(sock: i64)` | — | Close a socket. |
+
+```bolt
+let server = tcp_listen(9000)
+loop {
+    let conn = tcp_accept(server)
+    let msg = tcp_recv(conn, 4096)
+    tcp_send(conn, "you said: " + msg)
+    tcp_close(conn)
+}
+```
+
+TCP is a stream: one `tcp_send` can arrive as several `tcp_recv` results, and the other way round. For
+encrypted connections (https), use the `http` module below.
+
+## Library modules
+
+Modules written in Bolt, in the `lib/` folder. Load one with `import "name"`.
+
+### json
+
+Build JSON text and read values out of it.
+
+| Function | Returns | Description |
+|---|---|---|
+| `json_quote(s: str)` | `str` | `s` as a JSON string, quotes and escapes included. |
+| `json_obj()`, `json_add_str(o, key, v)`, `json_add_i64`, `json_add_f64`, `json_add_bool`, `json_add_raw(o, key, json)`, `json_end(o)` | `str` | Build an object one field at a time: `json_end(json_add_i64(json_obj(), "n", 1))` gives `{"n":1}`. |
+| `json_array(items: [str])` | `str` | An array from already-encoded values. |
+| `json_get(t: str, key: str)` | `str` | The raw JSON of a key's value in the object `t` (top level only), or `""` if it is missing. Call it again on the result to go deeper. |
+| `json_items(t: str)` | `[str]` | The elements of an array, each as raw JSON. |
+| `json_str(raw)` / `json_i64(raw)` / `json_f64(raw)` / `json_bool(raw)` | | Decode a raw value. `json_str` decodes escapes, including `\uXXXX`; `json_i64` also accepts numbers sent as strings (Discord ids, for example). |
+| `json_is_null(raw)` | `bool` | True for `null` or a missing value. |
+
+```bolt
+import "json"
+let user = "{\"name\": \"ann\", \"langs\": [\"bolt\", \"c\"], \"address\": {\"city\": \"Oslo\"}}"
+println(json_str(json_get(user, "name")))                       // ann
+println(len(json_items(json_get(user, "langs"))))               // 2
+println(json_str(json_get(json_get(user, "address"), "city")))  // Oslo
+```
+
+### http
+
+An HTTP client (https included) and helpers for writing servers. The client runs the `curl` program, which ships
+with Linux, macOS and Windows 10 or newer. Every argument travels through a curl config file, never through the
+shell, so URLs, headers and bodies may contain any character.
+
+| Function | Returns | Description |
+|---|---|---|
+| `http_get(url)` | `str` | The body of a GET request (`""` on failure). |
+| `http_request(method, url, headers: [str], body)` | `HttpResponse` | Any request. `headers` are lines like `"Authorization: Bearer xyz"`. The result has `status` (0 if no connection could be made) and `body`. |
+| `http_post_json(url, json, headers: [str])` | `HttpResponse` | POST with `Content-Type: application/json`. |
+| `http_read_request(conn)` | `str` | Server side: read a whole request (headers and body) from a connection. |
+| `http_method(req)`, `http_path(req)`, `http_query(req)`, `http_query_param(req, name)`, `http_header(req, name)`, `http_body(req)` | `str` | Pick a request apart. |
+| `http_respond(conn, status, content_type, body)` | — | Send a complete response. |
+
+See [Building real programs](apps.md) for a web server and a Discord bot built with these.
+
+### strings
+
+`pad_left(s, width)`, `pad_right(s, width)`, `replace(s, from, to)`, `count(s, sub)`, `is_digits(s)` and more:
+see [`lib/strings.bt`](../lib/strings.bt).
+

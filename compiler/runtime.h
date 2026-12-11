@@ -455,6 +455,17 @@ static int64_t bt_clock_ns(void) {
 #endif
 }
 static int64_t bt_time_unix(void) { return (int64_t)time(NULL); }
+static bt_str bt_os_name(void) {
+#if defined(_WIN32)
+    return (bt_str){"windows", 7};
+#elif defined(__APPLE__)
+    return (bt_str){"macos", 5};
+#elif defined(__linux__)
+    return (bt_str){"linux", 5};
+#else
+    return (bt_str){"unix", 4};
+#endif
+}
 static void bt_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
 #if defined(_WIN32)
@@ -470,6 +481,10 @@ static bt_str bt_getenv(bt_str name) {
 }
 static bool bt_file_exists(bt_str path) {
     char *c = bt_tmp_cstr(path); struct stat st; int r = stat(c, &st); free(c);
+    return r == 0;
+}
+static bool bt_remove_file(bt_str path) {
+    char *c = bt_tmp_cstr(path); int r = remove(c); free(c);
     return r == 0;
 }
 static int bt_exit_code(int st) {

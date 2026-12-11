@@ -1,5 +1,37 @@
 # The `bolt` command
 
+- [Installing](#installing) · [Commands](#commands) · [Flags](#flags) · [Environment variables](#environment-variables)
+- [How it works](#how-it-works) · [Running tests](#running-tests) · [Choosing the C backend](#choosing-the-c-backend) · [Exit codes](#exit-codes)
+
+## Installing
+
+Bolt needs **Python 3.8+** and a C compiler: clang, gcc, or zig (`python3 -m pip install ziglang`, which works
+on every platform and needs no admin rights).
+
+**Linux and macOS**
+
+```sh
+git clone https://github.com/DevMatyz/bolt-code.git
+cd bolt-code
+./install.sh            # links `bolt` into ~/.local/bin
+```
+
+**Windows** (PowerShell)
+
+```powershell
+git clone https://github.com/DevMatyz/bolt-code.git
+cd bolt-code
+powershell -ExecutionPolicy Bypass -File install.ps1   # adds bin\ to your PATH; installs zig if you have no C compiler
+bolt run examples\hello.bt                             # in a new terminal
+```
+
+On Windows, `bolt` is `bin\bolt.cmd`. It runs with zig, MinGW gcc, or clang (clang's default MSVC target needs
+Visual Studio's build tools installed). `bolt build app.bt` makes `app.exe`, and the build cache lives in
+`%LOCALAPPDATA%\bolt\cache`. Everything in the language works the same as on Linux and macOS, including
+`par for`, `bolt test` and the network functions.
+
+## Commands
+
 ```
 bolt run    <file.bt> [flags] [-- program args...]   compile (cached) and run
 bolt build  <file.bt> [-o out] [flags]               produce a standalone native executable
@@ -44,19 +76,21 @@ app.bt ──► lexer ──► parser ──► type checker + code generator 
 ```
 
 - The compiler (`compiler/boltc.py`) type-checks the whole program and translates it to C (GNU C11).
-- The C backend (the newest clang found, see above) compiles it with
-  `-O3 -march=native -fwrapv -fno-math-errno -ffp-contract=off -pthread`.
+- The C backend (the newest clang found, see below) compiles it with
+  `-O3 -march=native -fwrapv -fno-math-errno -ffp-contract=off`, linking `-lm -pthread` (Linux, macOS) or
+  `-lws2_32` (Windows).
   `-fwrapv` defines integer overflow as wrapping. `-ffp-contract=off` keeps float results bit-for-bit identical to
   IEEE 754 (and to Rust).
 - The whole program becomes one C translation unit, so every function is visible to the optimizer
   (similar to link-time optimization).
-- Builds are cached in `~/.cache/bolt`, keyed by the generated code and flags, so `bolt run` on an unchanged
+- Builds are cached in `~/.cache/bolt` (`%LOCALAPPDATA%\bolt\cache` on Windows), keyed by the generated code and flags, so `bolt run` on an unchanged
   file starts instantly. Delete that folder to clear the cache.
 
 ## Running tests
 
 `bolt test file.bt` compiles the file in `--safe` mode and runs every function whose name starts with `test_`
-(they take no parameters and return nothing). Each test runs in its own process, so one panicking test doesn't stop
+(they take no parameters and return nothing). Each test runs in its own process (on Windows, the test program
+starts itself again for each test), so one panicking test doesn't stop
 the others. A passing test's output is hidden, and a failing test's output is shown under it:
 
 ```
@@ -81,7 +115,7 @@ backend is in use:
 
 ```
 $ bolt version
-bolt 1.3.0
+bolt 1.4.0
 C backend: /usr/local/lib/python3.13/site-packages/ziglang/zig cc (clang 22)
 ```
 

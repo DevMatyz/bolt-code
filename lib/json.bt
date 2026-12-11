@@ -1,0 +1,229 @@
+// JSON for Bolt: build JSON text, and read values out of JSON text.
+// Use with:  import "json"
+//
+// Reading works on the text itself: json_get(text, "key") returns the raw JSON of that key's value in the
+// top-level object, which you can then read with json_str / json_i64 / json_f64 / json_bool, or search again for
+// nested objects. json_items splits an array into its elements.
+//
+//   let msg = "{\"id\": \"42\", \"author\": {\"name\": \"ann\"}, \"tags\": [1, 2]}"
+//   json_str(json_get(msg, "id"))                       // "42"
+//   json_str(json_get(json_get(msg, "author"), "name"))  // "ann"
+//   len(json_items(json_get(msg, "tags")))               // 2
+//
+// Building: json_quote("text") gives "\"text\"" with escapes; the Obj helpers build an object field by field:
+//
+//   var o = json_obj()
+//   o = json_add_str(o, "content", "hello")
+//   o = json_add_i64(o, "count", 3)
+//   println(json_end(o))                                  // {"content":"hello","count":3}
+
+// ---------- building ----------
+
+// `s` as a JSON string literal, quotes included.
+fn json_quote(s: str) -> str {
+    var out = "\""
+    var start = 0
+    for i in 0..len(s) {
+        let c = s[i]
+        var esc = ""
+        if c == '"' { esc = "\\\"" }
+        else if c == '\\' { esc = "\\\\" }
+        else if c == '\n' { esc = "\\n" }
+        else if c == '\r' { esc = "\\r" }
+        else if c == '\t' { esc = "\\t" }
+        else if c < 32 { esc = "\\u00" + json_hex2(c) }
+        if len(esc) > 0 {
+            out += substr(s, start, i) + esc
+            start = i + 1
+        }
+    }
+    return out + substr(s, start, len(s)) + "\""
+}
+
+fn json_hex2(c: u8) -> str {
+    let d = "0123456789abcdef"
+    return chr(d[(c / 16) as i64]) + chr(d[(c % 16) as i64])
+}
+
+// An object under construction: call json_obj(), then json_add_*, then json_end.
+fn json_obj() -> str { return "{" }
+fn json_sep(o: str) -> str {
+    if len(o) > 1 { return o + "," }
+    return o
+}
+fn json_add_str(o: str, key: str, v: str) -> str { return json_sep(o) + json_quote(key) + ":" + json_quote(v) }
+fn json_add_i64(o: str, key: str, v: i64) -> str { return json_sep(o) + json_quote(key) + ":" + to_str(v) }
+fn json_add_f64(o: str, key: str, v: f64) -> str { return json_sep(o) + json_quote(key) + ":" + to_str(v) }
+fn json_add_bool(o: str, key: str, v: bool) -> str { return json_sep(o) + json_quote(key) + ":" + to_str(v) }
+// Adds an already-encoded JSON value (an object, an array, null ...).
+fn json_add_raw(o: str, key: str, raw: str) -> str { return json_sep(o) + json_quote(key) + ":" + raw }
+fn json_end(o: str) -> str { return o + "}" }
+
+// A JSON array from already-encoded values.
+fn json_array(items: [str]) -> str { return "[" + join(items, ",") + "]" }
+
+// ---------- reading ----------
+
+fn json_ws(t: str, i: i64) -> i64 {
+    var j = i
+    while j < len(t) && (t[j] == ' ' || t[j] == '\n' || t[j] == '\r' || t[j] == '\t') { j += 1 }
+    return j
+}
+
+// Index just past the JSON value that starts at t[i] (after whitespace).
+fn json_skip(t: str, i: i64) -> i64 {
+    var j = json_ws(t, i)
+    if j >= len(t) { return j }
+    let c = t[j]
+    if c == '"' {
+        j += 1
+        while j < len(t) && t[j] != '"' {
+            if t[j] == '\\' { j += 1 }
+            j += 1
+        }
+        return j + 1
+    }
+    if c == '{' || c == '[' {
+        var depth = 0
+        while j < len(t) {
+            let d = t[j]
+            if d == '"' {
+                j = json_skip(t, j)
+                continue
+            }
+            if d == '{' || d == '[' { depth += 1 }
+            if d == '}' || d == ']' {
+                depth -= 1
+                if depth == 0 { return j + 1 }
+            }
+            j += 1
+        }
+        return j
+    }
+    while j < len(t) && t[j] != ',' && t[j] != '}' && t[j] != ']' && t[j] != ' ' && t[j] != '\n' && t[j] != '\r' && t[j] != '\t' {
+        j += 1
+    }
+    return j
+}
+
+// The raw JSON of `key`'s value in the object `t` (top level only), or "" if the key is missing.
+fn json_get(t: str, key: str) -> str {
+    var i = json_ws(t, 0)
+    if i >= len(t) || t[i] != '{' { return "" }
+    i += 1
+    loop {
+        i = json_ws(t, i)
+        if i >= len(t) || t[i] == '}' { return "" }
+        let ks = i
+        i = json_skip(t, i)
+        let k = json_str(substr(t, ks, min(i, len(t))))
+        i = json_ws(t, i)
+        if i >= len(t) || t[i] != ':' { return "" }
+        let vs = json_ws(t, i + 1)
+        i = json_skip(t, vs)
+        if k == key { return substr(t, vs, min(i, len(t))) }
+        i = json_ws(t, i)
+        if i < len(t) && t[i] == ',' { i += 1 }
+    }
+    return ""
+}
+
+// The elements of the array `t`, each as raw JSON.
+fn json_items(t: str) -> [str] {
+    var out: [str] = []
+    var i = json_ws(t, 0)
+    if i >= len(t) || t[i] != '[' { return out }
+    i += 1
+    loop {
+        i = json_ws(t, i)
+        if i >= len(t) || t[i] == ']' { return out }
+        let s = i
+        i = json_skip(t, i)
+        out.push(substr(t, s, min(i, len(t))))
+        i = json_ws(t, i)
+        if i < len(t) && t[i] == ',' { i += 1 }
+    }
+    return out
+}
+
+fn json_hexval(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c - '0') as i64 }
+    if c >= 'a' && c <= 'f' { return (c - 'a') as i64 + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A') as i64 + 10 }
+    return 0
+}
+
+// UTF-8 bytes of a code point.
+fn json_utf8(cp: i64) -> str {
+    if cp < 0x80 { return chr(cp as u8) }
+    if cp < 0x800 { return chr((0xC0 | (cp >> 6)) as u8) + chr((0x80 | (cp & 0x3F)) as u8) }
+    if cp < 0x10000 {
+        return chr((0xE0 | (cp >> 12)) as u8) + chr((0x80 | ((cp >> 6) & 0x3F)) as u8) + chr((0x80 | (cp & 0x3F)) as u8)
+    }
+    return chr((0xF0 | (cp >> 18)) as u8) + chr((0x80 | ((cp >> 12) & 0x3F)) as u8) +
+           chr((0x80 | ((cp >> 6) & 0x3F)) as u8) + chr((0x80 | (cp & 0x3F)) as u8)
+}
+
+// The text of a JSON string value (escapes decoded). Returns "" for anything that isn't a string.
+fn json_str(raw: str) -> str {
+    let t = trim(raw)
+    if len(t) < 2 || t[0] != '"' { return "" }
+    if find(t, "\\") < 0 { return substr(t, 1, len(t) - 1) }
+    var out = ""
+    var i = 1
+    while i < len(t) - 1 {
+        let c = t[i]
+        if c != '\\' {
+            var j = i
+            while j < len(t) - 1 && t[j] != '\\' { j += 1 }
+            out += substr(t, i, j)
+            i = j
+            continue
+        }
+        let e = t[i + 1]
+        i += 2
+        if e == 'n' { out += "\n" }
+        else if e == 't' { out += "\t" }
+        else if e == 'r' { out += "\r" }
+        else if e == 'b' { out += "\x08" }
+        else if e == 'f' { out += "\x0c" }
+        else if e == 'u' && i + 4 <= len(t) {
+            var cp = 0
+            for k in 0..4 { cp = cp * 16 + json_hexval(t[i + k]) }
+            i += 4
+            // a surrogate pair encodes one character above U+FFFF
+            if cp >= 0xD800 && cp < 0xDC00 && i + 6 <= len(t) && t[i] == '\\' && t[i + 1] == 'u' {
+                var lo = 0
+                for k in 0..4 { lo = lo * 16 + json_hexval(t[i + 2 + k]) }
+                if lo >= 0xDC00 && lo < 0xE000 {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    i += 6
+                }
+            }
+            out += json_utf8(cp)
+        }
+        else { out += chr(e) }
+    }
+    return out
+}
+
+fn json_i64(raw: str) -> i64 {
+    let t = trim(raw)
+    if len(t) == 0 || t == "null" { return 0 }
+    if t[0] == '"' { return parse_i64(json_str(t)) }   // Discord and others send big ids as strings
+    if find(t, ".") >= 0 || find(t, "e") >= 0 || find(t, "E") >= 0 { return parse_f64(t) as i64 }
+    return parse_i64(t)
+}
+
+fn json_f64(raw: str) -> f64 {
+    let t = trim(raw)
+    if len(t) == 0 || t == "null" { return 0.0 }
+    return parse_f64(t)
+}
+
+fn json_bool(raw: str) -> bool { return trim(raw) == "true" }
+
+fn json_is_null(raw: str) -> bool {
+    let t = trim(raw)
+    return len(t) == 0 || t == "null"
+}

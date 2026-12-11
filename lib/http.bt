@@ -1,0 +1,205 @@
+// HTTP for Bolt: a client (https works too) and helpers for writing small servers.
+// Use with:  import "http"
+//
+// Client: requests are made by the `curl` program, which comes with Linux, macOS and Windows 10+. Every
+// argument goes through a curl config file, never through the shell, so URLs, headers and bodies can contain
+// any characters.
+//
+//   let page = http_get("https://example.com")
+//   let r = http_request("POST", url, ["Content-Type: application/json"], "{\"content\":\"hi\"}")
+//   if r.status == 200 { println(r.body) }
+//
+// Server: accept connections with tcp_listen / tcp_accept, then read and answer them:
+//
+//   let server = tcp_listen(8080)
+//   loop {
+//       let conn = tcp_accept(server)
+//       let req = http_read_request(conn)
+//       http_respond(conn, 200, "text/plain", "you asked for " + http_path(req))
+//       tcp_close(conn)
+//   }
+
+struct HttpResponse {
+    status: i64,      // HTTP status code, or 0 if the request could not be made
+    body: str,
+}
+
+fn http_temp_dir() -> str {
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        let d = getenv(name)
+        if len(d) > 0 { return d }
+    }
+    return "/tmp"
+}
+
+fn http_temp_file(tag: str) -> str {
+    let sep = if os_name() == "windows" { "\\" } else { "/" }
+    return http_temp_dir() + sep + "bolt_" + tag + "_" + to_str(clock_ns()) + "_" + to_str(rand_int(0, 1_000_000_000))
+}
+
+// A value in a curl config file: quoted, with \ and " escaped.
+fn http_cfg_value(s: str) -> str {
+    var out = "\""
+    for i in 0..len(s) {
+        let c = s[i]
+        if c == '"' || c == '\\' { out += "\\" + chr(c) }
+        else if c == '\n' { out += "\\n" }
+        else if c == '\r' { out += "\\r" }
+        else { out += chr(c) }
+    }
+    return out + "\""
+}
+
+fn http_shell_path(p: str) -> str {
+    if os_name() == "windows" { return "\"" + p + "\"" }
+    return "'" + join(split(p, "'"), "'\\''") + "'"
+}
+
+// Makes an HTTP request. `headers` are lines like "Authorization: Bot TOKEN". `body` may be "".
+fn http_request(method: str, url: str, headers: [str], body: str) -> HttpResponse {
+    let cfg = http_temp_file("curl")
+    var c = "silent\nshow-error\nlocation\nmax-time = 60\n"
+    c += "request = " + http_cfg_value(method) + "\n"
+    c += "url = " + http_cfg_value(url) + "\n"
+    c += "write-out = \"\\n%{http_code}\"\n"
+    for h in headers { c += "header = " + http_cfg_value(h) + "\n" }
+    var data_file = ""
+    if len(body) > 0 {
+        data_file = http_temp_file("body")
+        write_file(data_file, body)
+        c += "data-binary = " + http_cfg_value("@" + data_file) + "\n"
+    }
+    write_file(cfg, c)
+    let out = shell_output("curl -K " + http_shell_path(cfg))
+    remove_file(cfg)
+    if len(data_file) > 0 { remove_file(data_file) }
+    // the last line is the status code that write-out added
+    var cut = len(out) - 1
+    while cut >= 0 && out[cut] != '\n' { cut -= 1 }
+    if cut < 0 { return HttpResponse { status: 0, body: out } }
+    let code = trim(substr(out, cut + 1, len(out)))
+    var status = 0
+    if len(code) > 0 && code[0] >= '0' && code[0] <= '9' { status = parse_i64(code) }
+    return HttpResponse { status: status, body: substr(out, 0, cut) }
+}
+
+// GET a URL and return the body ("" on failure).
+fn http_get(url: str) -> str {
+    return http_request("GET", url, [], "").body
+}
+
+// POST a JSON body. Extra headers (such as Authorization) go in `headers`.
+fn http_post_json(url: str, json: str, headers: [str]) -> HttpResponse {
+    var hs = copy(headers)
+    hs.push("Content-Type: application/json")
+    return http_request("POST", url, hs, json)
+}
+
+// ---------- server side ----------
+
+// Reads one request (headers and, if there is a Content-Length, the body) from a connection.
+fn http_read_request(conn: i64) -> str {
+    var req = ""
+    var head_end = -1
+    while head_end < 0 {
+        let chunk = tcp_recv(conn, 65536)
+        if len(chunk) == 0 { return req }
+        req += chunk
+        head_end = find(req, "\r\n\r\n")
+    }
+    let want = head_end + 4 + parse_i64_or(http_header(req, "Content-Length"), 0)
+    while len(req) < want {
+        let chunk = tcp_recv(conn, 65536)
+        if len(chunk) == 0 { return req }
+        req += chunk
+    }
+    return req
+}
+
+fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    let t = trim(s)
+    if len(t) == 0 { return fallback }
+    for b in t { if b < '0' || b > '9' { return fallback } }
+    return parse_i64(t)
+}
+
+fn http_request_line(req: str) -> [str] {
+    var e = find(req, "\r\n")
+    if e < 0 { e = len(req) }
+    return split(substr(req, 0, e), " ")
+}
+
+// "GET", "POST" ...
+fn http_method(req: str) -> str {
+    let parts = http_request_line(req)
+    return parts[0]
+}
+
+// The path without the query string: "/api/hello".
+fn http_path(req: str) -> str {
+    let parts = http_request_line(req)
+    if len(parts) < 2 { return "/" }
+    let q = find(parts[1], "?")
+    if q >= 0 { return substr(parts[1], 0, q) }
+    return parts[1]
+}
+
+// The query string without the "?": "name=ann&x=1", or "".
+fn http_query(req: str) -> str {
+    let parts = http_request_line(req)
+    if len(parts) < 2 { return "" }
+    let q = find(parts[1], "?")
+    if q < 0 { return "" }
+    return substr(parts[1], q + 1, len(parts[1]))
+}
+
+// One query parameter's value (not URL-decoded), or "".
+fn http_query_param(req: str, name: str) -> str {
+    for kv in split(http_query(req), "&") {
+        let eq = find(kv, "=")
+        if eq >= 0 && substr(kv, 0, eq) == name { return substr(kv, eq + 1, len(kv)) }
+    }
+    return ""
+}
+
+// A header's value (name matched without regard to case), or "".
+fn http_header(req: str, name: str) -> str {
+    let want = lower(name) + ":"
+    for line in split(req, "\r\n") {
+        if len(line) == 0 { return "" }
+        if starts_with(lower(line), want) { return trim(substr(line, len(want), len(line))) }
+    }
+    return ""
+}
+
+fn http_body(req: str) -> str {
+    let e = find(req, "\r\n\r\n")
+    if e < 0 { return "" }
+    return substr(req, e + 4, len(req))
+}
+
+fn http_status_text(status: i64) -> str {
+    return match status {
+        200 => "OK"
+        201 => "Created"
+        204 => "No Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        500 => "Internal Server Error"
+        _ => "Status"
+    }
+}
+
+// Sends a complete response and asks the client to close the connection.
+fn http_respond(conn: i64, status: i64, content_type: str, body: str) {
+    var r = "HTTP/1.1 " + to_str(status) + " " + http_status_text(status) + "\r\n"
+    r += "Content-Type: " + content_type + "\r\n"
+    r += "Content-Length: " + to_str(len(body)) + "\r\n"
+    r += "Connection: close\r\n\r\n"
+    tcp_send(conn, r + body)
+}

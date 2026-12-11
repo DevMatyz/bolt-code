@@ -8,17 +8,19 @@
 </p>
 
 <p align="center">
-  <img alt="version 1.3.0" src="https://img.shields.io/badge/version-1.3.0-111111?style=flat-square">
+  <img alt="version 1.4.0" src="https://img.shields.io/badge/version-1.4.0-111111?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-111111?style=flat-square"></a>
-  <img alt="Linux and macOS" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-111111?style=flat-square">
+  <img alt="Linux, macOS and Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-111111?style=flat-square">
+  <a href="https://github.com/DevMatyz/bolt-code/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/DevMatyz/bolt-code/ci.yml?branch=main&style=flat-square&label=tests"></a>
   <img alt="needs Python 3.8+ and clang or gcc" src="https://img.shields.io/badge/needs-Python%203.8%2B%20%C2%B7%20clang%20or%20gcc-111111?style=flat-square">
 </p>
 
 <p align="center">
   <a href="#install">Install</a> ·
+  <a href="docs/tour.md"><b>10-minute tour</b></a> ·
   <a href="docs/guide.md">Language guide</a> ·
   <a href="docs/reference.md">Standard library</a> ·
-  <a href="docs/cli.md">CLI</a> ·
+  <a href="docs/apps.md">Building apps</a> ·
   <a href="docs/performance.md">Performance</a> ·
   <a href="examples">Examples</a>
 </p>
@@ -56,6 +58,10 @@ fn main() {
   parallel sum, and rejects data races at compile time.
 - **Safe when you want it.** `--safe` adds bounds and division checks, hoisted out of hot loops so they cost
   almost nothing.
+- **Runs everywhere.** Linux, macOS and Windows, tested on all three in CI. `bolt build` makes a standalone
+  native program.
+- **Ready for real programs.** TCP networking, an HTTP client and server toolkit, JSON, environment variables and
+  shell commands are built in or one `import` away. See the web server and Discord bot examples below.
 
 ## Faster than C and Rust
 
@@ -124,9 +130,11 @@ Reproduce with `python3 bench/run.py` (sources in `bench/bolt/`, `bench/c/` and 
 
 ## Install
 
-Requirements: **Python 3.8+** and **clang** (recommended) or **gcc**, on Linux or macOS (use WSL on Windows).
-Bolt uses the newest clang it finds; `python3 -m pip install ziglang` provides a current one (clang 22) if
-your system's is old ([details](docs/cli.md#choosing-the-c-backend)).
+You need **Python 3.8+** and a C compiler: **clang** (recommended), **gcc**, or **zig**. No C compiler?
+`python3 -m pip install ziglang` installs a self-contained one (clang 22) on any platform, and Bolt finds it
+automatically ([details](docs/cli.md#choosing-the-c-backend)).
+
+**Linux and macOS**
 
 ```sh
 git clone https://github.com/DevMatyz/bolt-code.git
@@ -135,7 +143,16 @@ cd bolt-code
 bolt run examples/hello.bt
 ```
 
-Or run it in place without installing: `./bin/bolt run examples/hello.bt`.
+**Windows** (PowerShell)
+
+```powershell
+git clone https://github.com/DevMatyz/bolt-code.git
+cd bolt-code
+powershell -ExecutionPolicy Bypass -File install.ps1   # adds bolt to PATH, installs zig if needed
+bolt run examples\hello.bt                             # in a new terminal
+```
+
+Or run it in place without installing: `./bin/bolt run examples/hello.bt` (`bin\bolt run ...` on Windows).
 
 ## Quick tour
 
@@ -177,6 +194,39 @@ fn main() {
 }
 ```
 
+## Build real things
+
+A web server with a JSON API ([full example](examples/http_server.bt)):
+
+```rust
+import "http"
+import "json"
+
+fn main() {
+    let server = tcp_listen(8080)
+    loop {
+        let conn = tcp_accept(server)
+        let req = http_read_request(conn)
+        var reply = json_obj()
+        reply = json_add_str(reply, "hello", http_query_param(req, "name"))
+        http_respond(conn, 200, "application/json", json_end(reply))
+        tcp_close(conn)
+    }
+}
+```
+
+| Example | What it shows |
+|---|---|
+| [`http_server.bt`](examples/http_server.bt) | A web server: HTML page, JSON API, POST echo |
+| [`discord_bot.bt`](examples/discord_bot.bt) | A Discord bot that answers `!ping`, `!roll`, `!fib` |
+| [`discord_webhook.bt`](examples/discord_webhook.bt) | Post a message with an embed to a Discord channel |
+| [`parallel.bt`](examples/parallel.bt) | `par for` on every core |
+| [`calc.bt`](examples/calc.bt) | A calculator with enums, `match` and tests |
+| [`life.bt`](examples/life.bt), [`wordcount.bt`](examples/wordcount.bt), [`guess.bt`](examples/guess.bt) | Game of life, word counting, a guessing game |
+
+[Building real programs](docs/apps.md) walks through web servers, API clients, Discord bots and C libraries, and
+is honest about what Bolt can't do yet.
+
 ## What's in the language
 
 - **Types:** `i8`–`i64`, `u8`–`u64`, `f32`, `f64`, `bool`, `str`, arrays `[T]`, hash maps `{K: V}`, structs,
@@ -189,6 +239,8 @@ fn main() {
 - **Functions** with method-call syntax (`xs.push(1)`, `p.dist()`, `s.trim().upper()`)
 - **Batteries:** strings (`split`, `join`, `find`, `substr`, `trim`, ...), math, file and stdin I/O, args,
   random numbers, timing, O(n) parallel radix `sort`, SwissTable-style hash maps, arena-allocated strings
+- **System and network:** TCP sockets, environment variables, shell commands, and the `json` and `http`
+  (client with https, plus server helpers) modules
 - **Modules** with `import "file"` and **C interop** with `extern fn`
 - **Multi-core in one keyword:** `par for i in 0..n { ... }` with automatic reductions and compile-time data-race checks
 - **Two build modes:** fastest by default, or `--safe` with bounds and division checks (hoisted out of loops, so nearly free)
@@ -203,33 +255,37 @@ fn main() {
 
 ## Documentation
 
+Start with the **[10-minute tour](docs/tour.md)**. Everything else is listed on the [docs home page](docs/README.md).
+
 | Doc | What's in it |
 |---|---|
+| [Tour](docs/tour.md) | Bolt in 10 minutes, with runnable examples |
 | [Language guide](docs/guide.md) | The full language, start to finish |
-| [Standard library reference](docs/reference.md) | Every built-in function |
-| [CLI reference](docs/cli.md) | `bolt run / build / check / emit-c` and flags |
+| [Standard library reference](docs/reference.md) | Every built-in function, plus the `json`, `http` and `strings` modules |
+| [Building real programs](docs/apps.md) | Web servers, API clients, Discord bots, command-line tools, C libraries |
+| [CLI reference](docs/cli.md) | Installing on each OS, `bolt run / build / test / check / emit-c`, flags |
 | [Performance & benchmarks](docs/performance.md) | Bolt vs C and Rust numbers, and why |
-| [examples/](examples) | Runnable programs: calculator (enums, match, tests), fizzbuzz, word count, game of life, guessing game, parallel primes, modules, C interop |
 
 ## Project layout
 
 ```
-bin/bolt              the command-line tool
+bin/bolt              the command-line tool (bin/bolt.cmd on Windows)
 compiler/boltc.py     the compiler: parser, type checker, optimizer, C generator (Python)
-compiler/runtime.h    the runtime (strings arena, thread pool, I/O) included in every program
-lib/                  standard library modules written in Bolt (import "strings")
+compiler/runtime.h    the runtime (strings arena, thread pool, sockets, I/O) included in every program
+lib/                  modules written in Bolt: json, http, strings (import "json")
 examples/             example programs
-tests/                regression tests: tests/run.sh
+tests/                regression tests: python3 tests/run.py
 bench/                Bolt vs C vs Rust benchmarks: python3 bench/run.py (chart: bench/chart.py)
 assets/               logo and benchmark charts
-docs/                 documentation
+docs/                 documentation (start at docs/README.md)
 ```
 
 ## Status & limitations
 
-Bolt 1.3 is a complete, usable language for command-line tools, algorithms, simulations, data crunching and
-competitive programming. Things it does **not** have yet: generics, closures, general-purpose threads
-(`par for` covers data parallelism), and a package manager. Memory is freed at exit or with `free()`; there is no GC
+Bolt 1.4 is a complete, usable language for command-line tools, web services, bots, algorithms, simulations,
+data crunching and competitive programming, on Linux, macOS and Windows. Things it does **not** have yet:
+generics, closures, a GUI toolkit, WebSockets, general-purpose threads (`par for` covers data parallelism), and a
+package manager. Memory is freed at exit or with `free()`; there is no GC
 (see [Memory model](docs/guide.md#20-memory-model)).
 
 ## License

@@ -1,0 +1,51 @@
+// A small web server: an HTML page with a visit counter and a JSON API.
+//   bolt run examples/http_server.bt            then open http://localhost:8080
+//   bolt run examples/http_server.bt -- 9000 5  (port 9000, stop after 5 requests)
+import "http"
+import "json"
+
+fn page(visits: i64) -> str {
+    return f"<!doctype html><html><head><meta charset=\"utf-8\"><title>Bolt</title></head>" +
+           f"<body style=\"font-family:sans-serif;max-width:40em;margin:3em auto\">" +
+           f"<h1>Hello from Bolt</h1><p>This page has been served {visits} times.</p>" +
+           f"<p>Try <a href=\"/api/hello?name=you\">/api/hello?name=you</a>.</p></body></html>"
+}
+
+fn main() {
+    let a = args()
+    let port = if len(a) > 1 { parse_i64(a[1]) } else { 8080 }
+    let max_requests = if len(a) > 2 { parse_i64(a[2]) } else { -1 }
+    let server = tcp_listen(port)
+    if server < 0 {
+        eprintln("cannot listen on port " + to_str(port))
+        exit(1)
+    }
+    println(f"listening on http://localhost:{port}")
+    var visits = 0
+    var served = 0
+    while max_requests < 0 || served < max_requests {
+        let conn = tcp_accept(server)
+        if conn < 0 { continue }
+        let req = http_read_request(conn)
+        let path = http_path(req)
+        if path == "/" {
+            visits += 1
+            http_respond(conn, 200, "text/html; charset=utf-8", page(visits))
+        } else if path == "/api/hello" {
+            var name = http_query_param(req, "name")
+            if len(name) == 0 { name = "world" }
+            var o = json_obj()
+            o = json_add_str(o, "message", "hello, " + name)
+            o = json_add_i64(o, "visits", visits)
+            o = json_add_str(o, "os", os_name())
+            http_respond(conn, 200, "application/json", json_end(o))
+        } else if path == "/api/echo" && http_method(req) == "POST" {
+            http_respond(conn, 200, "application/json", http_body(req))
+        } else {
+            http_respond(conn, 404, "text/plain", "not found: " + path)
+        }
+        tcp_close(conn)
+        served += 1
+    }
+    tcp_close(server)
+}

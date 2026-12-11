@@ -37,3 +37,12 @@ jobs:
           python bin/bolt run examples/hello.bt
           python bin/bolt run examples/fizzbuzz.bt | tail -3
           python bin/bolt run examples/parallel.bt
+      - name: Web server smoke test
+        shell: bash
+        run: |
+          python bin/bolt build examples/http_server.bt -o server
+          (./server 8099 2 > server.log 2>&1 &)
+          sleep 2
+          curl -sf "http://127.0.0.1:8099/api/hello?name=ci" | tee hello.json
+          grep -q '"message":"hello, ci"' hello.json
+          curl -sf http://127.0.0.1:8099/ | grep -q "Hello from Bolt"

@@ -633,6 +633,9 @@ let argv = args()                 // [str]: argv[0] is the program name
 `print` and `println` take any number of arguments of any type and print them back to back.
 Floats print in the shortest form that reads back exactly (`0.1`, `2.0`, `1e+21`).
 
+For environment variables, shell commands, TCP sockets, JSON and HTTP, see the
+[standard library reference](reference.md#system) and [Building real programs](apps.md).
+
 ## 16. Modules (import)
 
 ```bolt
