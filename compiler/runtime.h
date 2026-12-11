@@ -8,9 +8,51 @@
 #include <math.h>
 #include <time.h>
 #include <inttypes.h>
-#include <pthread.h>
 #include <stdatomic.h>
+#include <sys/stat.h>
+#if defined(_WIN32)
+/* Windows: threads, clocks and sockets come from the Win32 API, so no pthreads or POSIX layer is needed.
+   Works with zig cc, clang (MSVC or MinGW target) and MinGW gcc. */
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+typedef SRWLOCK bt_mutex_t;
+typedef CONDITION_VARIABLE bt_cond_t;
+#define BT_MUTEX_INIT SRWLOCK_INIT
+#define BT_COND_INIT CONDITION_VARIABLE_INIT
+static inline void bt_mutex_lock(bt_mutex_t *m) { AcquireSRWLockExclusive(m); }
+static inline void bt_mutex_unlock(bt_mutex_t *m) { ReleaseSRWLockExclusive(m); }
+static inline void bt_cond_wait(bt_cond_t *c, bt_mutex_t *m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
+static inline void bt_cond_broadcast(bt_cond_t *c) { WakeAllConditionVariable(c); }
+typedef SOCKET bt_sock_t;
+#define BT_BAD_SOCK INVALID_SOCKET
+#define bt_sock_close closesocket
+#define popen _popen
+#define pclose _pclose
+#else
+#include <pthread.h>
 #include <unistd.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <netdb.h>
+#include <signal.h>
+typedef pthread_mutex_t bt_mutex_t;
+typedef pthread_cond_t bt_cond_t;
+#define BT_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define BT_COND_INIT PTHREAD_COND_INITIALIZER
+#define bt_mutex_lock pthread_mutex_lock
+#define bt_mutex_unlock pthread_mutex_unlock
+#define bt_cond_wait pthread_cond_wait
+#define bt_cond_broadcast pthread_cond_broadcast
+typedef int bt_sock_t;
+#define BT_BAD_SOCK (-1)
+#define bt_sock_close close
+#endif
 
 /* Fully unroll a loop whose trip count the Bolt compiler proved small and constant. */
 #if defined(__clang__)
@@ -370,11 +412,23 @@ static bt_str bt_pad(bt_str s, int64_t width, char align, char fill, bool zero) 
 /* ---------- io / os ---------- */
 static bool bt_eof_flag = false;
 static bt_str bt_read_line(void) {
+#if defined(_WIN32)
+    size_t cap = 256, n = 0; char *line = bt_alloc(cap);
+    for (;;) {
+        if (!fgets(line + n, (int)(cap - n), stdin)) break;
+        n += strlen(line + n);
+        if (n > 0 && line[n - 1] == '\n') break;
+        if (n + 1 >= cap) { cap *= 2; line = realloc(line, cap); if (!line) exit(102); }
+    }
+    if (n == 0 && (feof(stdin) || ferror(stdin))) { free(line); bt_eof_flag = true; return (bt_str){"", 0}; }
+#else
     char *line = NULL; size_t cap = 0;
-    ssize_t n = getline(&line, &cap, stdin);
-    if (n < 0) { free(line); bt_eof_flag = true; return (bt_str){"", 0}; }
+    ssize_t r = getline(&line, &cap, stdin);
+    if (r < 0) { free(line); bt_eof_flag = true; return (bt_str){"", 0}; }
+    size_t n = (size_t)r;
+#endif
     while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = 0;
-    return (bt_str){line, n};
+    return (bt_str){line, (int64_t)n};
 }
 static bt_str bt_read_file(bt_str path, int line) {
     char *c = bt_tmp_cstr(path); FILE *f = fopen(c, "rb"); free(c);
@@ -390,9 +444,123 @@ static void bt_write_file(bt_str path, bt_str data, int line) {
     fwrite(data.ptr, 1, (size_t)data.len, f); fclose(f);
 }
 static int64_t bt_clock_ns(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER f; LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (int64_t)((double)c.QuadPart * (1e9 / (double)f.QuadPart));
+#else
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#endif
 }
+static int64_t bt_time_unix(void) { return (int64_t)time(NULL); }
+static void bt_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) != 0) {}
+#endif
+}
+static bt_str bt_getenv(bt_str name) {
+    char *c = bt_tmp_cstr(name); const char *v = getenv(c); free(c);
+    return v ? bt_str_dup_buf(v, (int)strlen(v)) : (bt_str){"", 0};
+}
+static bool bt_file_exists(bt_str path) {
+    char *c = bt_tmp_cstr(path); struct stat st; int r = stat(c, &st); free(c);
+    return r == 0;
+}
+static int bt_exit_code(int st) {
+#if defined(_WIN32)
+    return st;
+#else
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+#endif
+}
+/* shell(cmd): run a command through the system shell (sh, or cmd.exe on Windows); returns its exit code. */
+static int64_t bt_shell(bt_str cmd) {
+    char *c = bt_tmp_cstr(cmd); fflush(stdout); fflush(stderr);
+    int st = system(c); free(c);
+    return st < 0 ? -1 : bt_exit_code(st);
+}
+/* shell_output(cmd): run a command and return what it printed to standard output. */
+static bt_str bt_shell_output(bt_str cmd) {
+    char *c = bt_tmp_cstr(cmd); fflush(stdout);
+    FILE *f = popen(c, "r"); free(c);
+    if (!f) return (bt_str){"", 0};
+    size_t cap = 4096, n = 0; char *p = bt_alloc(cap); size_t r;
+    while ((r = fread(p + n, 1, cap - n, f)) > 0) {
+        n += r;
+        if (n == cap) { cap *= 2; p = realloc(p, cap); if (!p) exit(102); }
+    }
+    pclose(f);
+    return (bt_str){p, (int64_t)n};
+}
+
+/* ---------- TCP sockets: handles are small integers, -1 means failure ---------- */
+static void bt_net_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+#if defined(_WIN32)
+    WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
+#else
+    signal(SIGPIPE, SIG_IGN);          /* a closed peer makes send() fail instead of killing the program */
+#endif
+}
+static int64_t bt_tcp_connect(bt_str host, int64_t port) {
+    bt_net_init();
+    char *h = bt_tmp_cstr(host), ps[16]; snprintf(ps, sizeof ps, "%d", (int)port);
+    struct addrinfo hints, *res = NULL, *a;
+    memset(&hints, 0, sizeof hints); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    int rc = getaddrinfo(h, ps, &hints, &res); free(h);
+    if (rc != 0) return -1;
+    bt_sock_t s = BT_BAD_SOCK;
+    for (a = res; a; a = a->ai_next) {
+        s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (s == BT_BAD_SOCK) continue;
+        if (connect(s, a->ai_addr, (int)a->ai_addrlen) == 0) break;
+        bt_sock_close(s); s = BT_BAD_SOCK;
+    }
+    freeaddrinfo(res);
+    if (s == BT_BAD_SOCK) return -1;
+    int one = 1; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+    return (int64_t)s;
+}
+static int64_t bt_tcp_listen(int64_t port) {
+    bt_net_init();
+    bt_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == BT_BAD_SOCK) return -1;
+    int one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+    struct sockaddr_in a; memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = htons((unsigned short)port);
+    if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, 128) != 0) { bt_sock_close(s); return -1; }
+    return (int64_t)s;
+}
+static int64_t bt_tcp_accept(int64_t server) {
+    bt_sock_t c = accept((bt_sock_t)server, NULL, NULL);
+    return c == BT_BAD_SOCK ? -1 : (int64_t)c;
+}
+static int64_t bt_tcp_send(int64_t sock, bt_str data) {
+    int64_t sent = 0;
+    while (sent < data.len) {
+        int64_t chunk = data.len - sent > (1 << 30) ? (1 << 30) : data.len - sent;
+        int r = (int)send((bt_sock_t)sock, data.ptr + sent, (int)chunk, 0);
+        if (r <= 0) return sent ? sent : -1;
+        sent += r;
+    }
+    return sent;
+}
+static bt_str bt_tcp_recv(int64_t sock, int64_t max) {
+    if (max <= 0) max = 65536;
+    char *p = bt_alloc((size_t)max);
+    int r = (int)recv((bt_sock_t)sock, p, (int)(max > (1 << 30) ? (1 << 30) : max), 0);
+    if (r <= 0) { free(p); return (bt_str){"", 0}; }
+    return (bt_str){p, r};
+}
+static void bt_tcp_close(int64_t sock) { if (sock >= 0) bt_sock_close((bt_sock_t)sock); }
 static _Thread_local uint64_t bt_rng = 0x9E3779B97F4A7C15ULL;
 static inline uint64_t bt_rand(void) {           /* xorshift64* */
     bt_rng ^= bt_rng >> 12; bt_rng ^= bt_rng << 25; bt_rng ^= bt_rng >> 27;
@@ -462,12 +630,12 @@ static inline uint64_t bt_fkey(double d) {
 typedef void (*bt_par_body)(void *ctx, int64_t lo, int64_t hi, int tid);
 static struct {
     int nthreads;                          /* total, including the main thread */
-    pthread_mutex_t mu; pthread_cond_t cv;
+    bt_mutex_t mu; bt_cond_t cv;
     _Atomic uint64_t gen;                  /* bumped once per job */
     bt_par_body fn; void *ctx; int64_t hi, chunk;
     _Atomic int64_t next;                  /* next unclaimed iteration */
     _Atomic int pending;                   /* workers still busy with the current job */
-} bt_pool = { 0, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
+} bt_pool = { 0, BT_MUTEX_INIT, BT_COND_INIT };
 static _Thread_local int bt_in_par = 0, bt_tid = 0;
 
 static inline void bt_cpu_relax(void) {
@@ -494,10 +662,10 @@ static void *bt_worker(void *arg) {
         uint64_t g; int spins = 0;
         while ((g = atomic_load_explicit(&bt_pool.gen, memory_order_acquire)) == seen) {
             if (++spins < 4000) { bt_cpu_relax(); continue; }
-            pthread_mutex_lock(&bt_pool.mu);
+            bt_mutex_lock(&bt_pool.mu);
             while (atomic_load_explicit(&bt_pool.gen, memory_order_acquire) == seen)
-                pthread_cond_wait(&bt_pool.cv, &bt_pool.mu);
-            pthread_mutex_unlock(&bt_pool.mu);
+                bt_cond_wait(&bt_pool.cv, &bt_pool.mu);
+            bt_mutex_unlock(&bt_pool.mu);
         }
         seen = g;
         bt_par_work(tid);
@@ -505,19 +673,33 @@ static void *bt_worker(void *arg) {
     }
     return NULL;
 }
+#if defined(_WIN32)
+static DWORD WINAPI bt_worker_win(LPVOID arg) { bt_worker(arg); return 0; }
+#endif
 static int bt_par_threads(void) {
     if (bt_pool.nthreads) return bt_pool.nthreads;
     long n = 0;
     const char *e = getenv("BOLT_THREADS");
     if (e && *e) n = atol(e);
+#if defined(_WIN32)
+    if (n <= 0) n = (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
     if (n <= 0) n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     if (n < 1) n = 1;
     if (n > BT_MAXT) n = BT_MAXT;
     for (long t = 1; t < n; t++) {
+#if defined(_WIN32)
+        HANDLE th = CreateThread(NULL, 64 << 20, bt_worker_win, (void *)(intptr_t)t,
+                                 STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (!th) { n = t; break; }
+        CloseHandle(th);
+#else
         pthread_t th; pthread_attr_t at; pthread_attr_init(&at);
         pthread_attr_setstacksize(&at, 64 << 20);
         if (pthread_create(&th, &at, bt_worker, (void *)(intptr_t)t) != 0) { n = t; break; }
         pthread_detach(th);
+#endif
     }
     bt_pool.nthreads = (int)n;
     return bt_pool.nthreads;
@@ -532,10 +714,10 @@ static void bt_par_run_chunk(bt_par_body fn, void *ctx, int64_t lo, int64_t hi, 
     bt_pool.fn = fn; bt_pool.ctx = ctx; bt_pool.hi = hi; bt_pool.chunk = chunk;
     atomic_store_explicit(&bt_pool.next, lo, memory_order_relaxed);
     atomic_store_explicit(&bt_pool.pending, T - 1, memory_order_relaxed);
-    pthread_mutex_lock(&bt_pool.mu);
+    bt_mutex_lock(&bt_pool.mu);
     atomic_fetch_add_explicit(&bt_pool.gen, 1, memory_order_release);
-    pthread_cond_broadcast(&bt_pool.cv);
-    pthread_mutex_unlock(&bt_pool.mu);
+    bt_cond_broadcast(&bt_pool.cv);
+    bt_mutex_unlock(&bt_pool.mu);
     bt_in_par = 1;
     bt_par_work(0);
     bt_in_par = 0;

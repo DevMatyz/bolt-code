@@ -4315,6 +4315,26 @@ class Gen:
         if name == "clock_ns":
             self.argc(n, args, 0)
             return "bt_clock_ns()", "i64"
+        # ---- operating system and network (see docs/reference.md#system-and-network)
+        simple = {   # name: (C function, parameter types, return type)
+            "time_unix": ("bt_time_unix", [], "i64"),
+            "sleep_ms": ("bt_sleep_ms", ["i64"], "void"),
+            "getenv": ("bt_getenv", ["str"], "str"),
+            "file_exists": ("bt_file_exists", ["str"], "bool"),
+            "shell": ("bt_shell", ["str"], "i64"),
+            "shell_output": ("bt_shell_output", ["str"], "str"),
+            "tcp_connect": ("bt_tcp_connect", ["str", "i64"], "i64"),
+            "tcp_listen": ("bt_tcp_listen", ["i64"], "i64"),
+            "tcp_accept": ("bt_tcp_accept", ["i64"], "i64"),
+            "tcp_send": ("bt_tcp_send", ["i64", "str"], "i64"),
+            "tcp_recv": ("bt_tcp_recv", ["i64", "i64"], "str"),
+            "tcp_close": ("bt_tcp_close", ["i64"], "void"),
+        }
+        if name in simple:
+            cfn, pts, rt = simple[name]
+            self.argc(n, args, len(pts))
+            cargs = ", ".join(self.coerce(a, t, f"{name} argument") for a, t in zip(args, pts))
+            return f"{cfn}({cargs})", rt
         if name == "rand":
             self.argc(n, args, 0)
             return "bt_rand()", "u64"
@@ -4470,8 +4490,50 @@ class Gen:
         A test's output is captured and shown only if it fails."""
         names = ", ".join(f'"{t}"' for t in self.tests)
         fns = ", ".join(f"f_{t}" for t in self.tests)
-        return f"""#include <sys/wait.h>
-static int bt_run_test(const char *name, void (*fn)(void)) {{
+        return f"""/* Each test runs in its own process. POSIX: fork. Windows: the program starts itself again with
+   BOLT_TEST_ONE set to the test's index. Output is captured and shown only for failing tests. */
+static void bt_report_test(const char *name, int ok, const char *buf, size_t len, int64_t t0, const char *why) {{
+    printf("test %s ... %s (%.1f ms)\\n", name, ok ? "ok" : "FAILED", (bt_clock_ns() - t0) / 1e6);
+    if (ok) return;
+    size_t i = 0;
+    while (i < len) {{
+        size_t j = i; while (j < len && buf[j] != '\\n') j++;
+        size_t k = j; if (k > i && buf[k - 1] == '\\r') k--;
+        printf("    %.*s\\n", (int)(k - i), buf + i); i = j + 1;
+    }}
+    if (why[0]) printf("    (%s)\\n", why);
+}}
+static char *bt_slurp(FILE *f, size_t *len) {{
+    char *buf = NULL, tmp[4096]; size_t cap = 0, r; *len = 0;
+    while ((r = fread(tmp, 1, sizeof tmp, f)) > 0) {{
+        if (*len + r > cap) {{ cap = (*len + r) * 2; buf = realloc(buf, cap); }}
+        memcpy(buf + *len, tmp, r); *len += r;
+    }}
+    return buf;
+}}
+#if defined(_WIN32)
+static int bt_run_test(int idx, const char *name, void (*fn)(void)) {{
+    (void)fn;
+    char exe[4096], num[32], cmd[4200], why[64] = "";
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(num, sizeof num, "%d", idx);
+    _putenv_s("BOLT_TEST_ONE", num); SetEnvironmentVariableA("BOLT_TEST_ONE", num);
+    snprintf(cmd, sizeof cmd, "\\"\\"%s\\" 2>&1\\"", exe);
+    fflush(stdout); fflush(stderr);
+    int64_t t0 = bt_clock_ns();
+    FILE *p = _popen(cmd, "rb");
+    if (!p) {{ perror("_popen"); exit(2); }}
+    size_t len; char *buf = bt_slurp(p, &len);
+    int st = _pclose(p);
+    _putenv_s("BOLT_TEST_ONE", ""); SetEnvironmentVariableA("BOLT_TEST_ONE", NULL);
+    if (st != 0 && st != 101) snprintf(why, sizeof why, "exited with code %d", st);
+    bt_report_test(name, st == 0, buf, len, t0, why);
+    free(buf);
+    return st == 0;
+}}
+#else
+static int bt_run_test(int idx, const char *name, void (*fn)(void)) {{
+    (void)idx;
     int fd[2];
     if (pipe(fd)) {{ perror("pipe"); exit(2); }}
     fflush(stdout); fflush(stderr);
@@ -4483,36 +4545,32 @@ static int bt_run_test(const char *name, void (*fn)(void)) {{
         fn(); fflush(stdout); _exit(0);
     }}
     close(fd[1]);
-    char *buf = NULL, tmp[4096]; size_t len = 0, cap = 0; ssize_t r;
-    while ((r = read(fd[0], tmp, sizeof tmp)) > 0) {{
-        if (len + (size_t)r > cap) {{ cap = (len + (size_t)r) * 2; buf = realloc(buf, cap); }}
-        memcpy(buf + len, tmp, (size_t)r); len += (size_t)r;
-    }}
-    close(fd[0]);
+    FILE *f = fdopen(fd[0], "rb");
+    size_t len; char *buf = bt_slurp(f, &len);
+    fclose(f);
     int st = 0; waitpid(pid, &st, 0);
     int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
-    printf("test %s ... %s (%.1f ms)\\n", name, ok ? "ok" : "FAILED", (bt_clock_ns() - t0) / 1e6);
-    if (!ok) {{
-        size_t i = 0;
-        while (i < len) {{
-            size_t j = i; while (j < len && buf[j] != '\\n') j++;
-            printf("    %.*s\\n", (int)(j - i), buf + i); i = j + 1;
-        }}
-        if (WIFSIGNALED(st)) printf("    (crashed: signal %d)\\n", WTERMSIG(st));
-        else if (WEXITSTATUS(st) != 101) printf("    (exited with code %d)\\n", WEXITSTATUS(st));
-    }}
+    char why[64] = "";
+    if (WIFSIGNALED(st)) snprintf(why, sizeof why, "crashed: signal %d", WTERMSIG(st));
+    else if (!ok && WEXITSTATUS(st) != 101) snprintf(why, sizeof why, "exited with code %d", WEXITSTATUS(st));
+    bt_report_test(name, ok, buf, len, t0, why);
     free(buf);
     return ok;
 }}
+#endif
 int main(int argc, char **argv) {{
     bt_argc = argc; bt_argv = argv;
     static const char *names[] = {{ {names} }};
     static void (*fns[])(void) = {{ {fns} }};
     int n = {len(self.tests)}, run = 0, passed = 0;
+#if defined(_WIN32)
+    const char *one = getenv("BOLT_TEST_ONE");
+    if (one && *one) {{ int i = atoi(one); if (i >= 0 && i < n) fns[i](); fflush(stdout); return 0; }}
+#endif
     for (int i = 0; i < n; i++) run += argc < 2 || strstr(names[i], argv[1]) != NULL;
     printf("running %d test%s\\n", run, run == 1 ? "" : "s");
     for (int i = 0; i < n; i++)
-        if (argc < 2 || strstr(names[i], argv[1])) passed += bt_run_test(names[i], fns[i]);
+        if (argc < 2 || strstr(names[i], argv[1])) passed += bt_run_test(i, names[i], fns[i]);
     printf("\\n%d passed, %d failed\\n", passed, run - passed);
     return passed == run ? 0 : 1;
 }}"""

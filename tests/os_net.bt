@@ -1,0 +1,31 @@
+// operating-system and network built-ins
+fn main() {
+    // environment, files, time
+    println(getenv("BOLT_SURELY_UNSET_VARIABLE") == "")
+    write_file("os_net_tmp.txt", "hello")
+    println(file_exists("os_net_tmp.txt"), " ", file_exists("no_such_file_here.txt"))
+    println(time_unix() > 1_600_000_000)
+    let t0 = clock_ns()
+    sleep_ms(20)
+    println((clock_ns() - t0) >= 15_000_000)
+
+    // shell commands (sh on Linux/macOS, cmd.exe on Windows)
+    println(trim(shell_output("echo bolt")))
+    println(shell("exit 3"))
+
+    // TCP over loopback: connect completes against the listen backlog before accept
+    let server = tcp_listen(47815)
+    println(server >= 0)
+    let client = tcp_connect("127.0.0.1", 47815)
+    println(client >= 0)
+    let conn = tcp_accept(server)
+    println(tcp_send(client, "ping from client"))
+    println(tcp_recv(conn, 1024))
+    tcp_send(conn, "pong")
+    println(tcp_recv(client, 1024))
+    tcp_close(client)
+    println(len(tcp_recv(conn, 1024)))      // peer closed: empty string
+    tcp_close(conn)
+    tcp_close(server)
+    println(tcp_connect("127.0.0.1", 1) < 0)
+}

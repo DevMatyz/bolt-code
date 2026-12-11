@@ -16,3 +16,6 @@ __pycache__/
 .idea/
 *.swp
 .DS_Store
+
+# Written by tests/os_net.bt
+tests/os_net_tmp.txt

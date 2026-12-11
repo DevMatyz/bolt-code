@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: tests (${{ matrix.os }}, ${{ matrix.cc }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, cc: clang }
+          - { os: ubuntu-latest, cc: gcc }
+          - { os: macos-latest, cc: clang }
+          - { os: windows-latest, cc: python -m ziglang cc }
+          - { os: windows-latest, cc: gcc }
+    runs-on: ${{ matrix.os }}
+    env:
+      BOLT_CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install zig (a C backend for Windows)
+        if: contains(matrix.cc, 'ziglang')
+        run: python -m pip install ziglang
+      - name: bolt version
+        run: python bin/bolt version
+      - name: Run the test suite
+        run: python tests/run.py
+      - name: Run the examples
+        shell: bash
+        run: |
+          python bin/bolt run examples/hello.bt
+          python bin/bolt run examples/fizzbuzz.bt | tail -3
+          python bin/bolt run examples/parallel.bt
