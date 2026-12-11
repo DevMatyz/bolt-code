@@ -103,7 +103,7 @@ def find_cc(explicit):
 
 
 # System libraries every program links: the math library and threads on Linux/macOS, sockets on Windows.
-SYSLIBS = ["-lws2_32"] if IS_WIN else ["-lm", "-pthread"]
+SYSLIBS = ["-lws2_32"] if IS_WIN else ["-lm", "-pthread"] + (["-ldl"] if sys.platform.startswith("linux") else [])
 
 
 def run_binary(binary, name, args):

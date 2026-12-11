@@ -10,8 +10,11 @@ usage: python3 tests/run.py
 """
 import glob
 import os
+import socket
 import subprocess
 import sys
+import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BOLT = [sys.executable, os.path.join(HERE, "..", "bin", "bolt")]
@@ -20,6 +23,51 @@ BOLT = [sys.executable, os.path.join(HERE, "..", "bin", "bolt")]
 def bolt(*args, cwd=HERE):
     r = subprocess.run([*BOLT, *args], cwd=cwd, capture_output=True, text=True)
     return r.returncode, (r.stdout + r.stderr).replace("\r\n", "\n")
+
+
+def wait_for_port(port, proc, seconds=60):
+    end = time.time() + seconds
+    while time.time() < end and proc.poll() is None:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def websocket_tests():
+    """A Bolt WebSocket server, talked to by a Bolt client and by a Python client sending hand-made frames."""
+    net = os.path.join(HERE, "net")
+    port = 47000 + os.getpid() % 2000
+    exe = os.path.join(tempfile.gettempdir(), f"bolt_ws_server_{os.getpid()}" + (".exe" if os.name == "nt" else ""))
+    rc, out = bolt("build", os.path.join(net, "ws_echo_server.bt"), "-o", exe)
+    if rc != 0:
+        return [f"websocket server did not build: {out[-500:]}"]
+    proc = subprocess.Popen([exe, str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    failed = []
+    try:
+        if not wait_for_port(port, proc):
+            return ["websocket server did not start"]
+        # wait_for_port's probe connection counts as nothing: the server skips connections without a handshake
+        rc, out = bolt("run", os.path.join(net, "ws_client.bt"), "--", str(port))
+        with open(os.path.join(net, "ws_client.expected")) as f:
+            if out.strip() != f.read().strip():
+                failed.append("net/ws_client.bt:\n" + out)
+        r = subprocess.run([sys.executable, os.path.join(net, "ws_raw_client.py"), str(port)],
+                           capture_output=True, text=True, timeout=120)
+        with open(os.path.join(net, "ws_raw_client.expected")) as f:
+            if r.stdout.replace("\r\n", "\n").strip() != f.read().strip():
+                failed.append("net/ws_raw_client.py:\n" + r.stdout + r.stderr)
+        proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            os.remove(exe)
+        except OSError:
+            pass
+    return failed
 
 
 def main():
@@ -47,6 +95,9 @@ def main():
         passed += 1
     else:
         failed.append("bolt test should report one failure: testmode/failing.bt")
+    ws_failed = websocket_tests()
+    passed += 2 - min(2, len(ws_failed))
+    failed += ws_failed
     for f in failed:
         print("FAIL", f)
     print(f"{passed} passed, {len(failed)} failed")

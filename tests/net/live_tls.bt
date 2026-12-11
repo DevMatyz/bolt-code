@@ -1,0 +1,13 @@
+// Live TLS check used by CI (needs internet): Discord's gateway over wss://, and an https request.
+import "http"
+import "json"
+fn main() {
+    println("tls available: ", tls_available())
+    let ws = ws_connect("wss://gateway.discord.gg/?v=10&encoding=json")
+    let hello = ws_recv(ws, 15_000)
+    println("gateway hello: ", json_i64(json_get(hello, "op")) == 10)
+    ws_close(ws)
+    let r = http_request("GET", "https://discord.com/api/v10/gateway", [], "")
+    println("https: ", r.status, " ", json_str(json_get(r.body, "url")))
+    if json_i64(json_get(hello, "op")) != 10 || r.status != 200 { exit(1) }
+}

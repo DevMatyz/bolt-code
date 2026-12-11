@@ -31,6 +31,7 @@ typedef SOCKET bt_sock_t;
 #define bt_sock_close closesocket
 #define popen _popen
 #define pclose _pclose
+#define strncasecmp _strnicmp
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -41,6 +42,9 @@ typedef SOCKET bt_sock_t;
 #include <netinet/tcp.h>
 #include <netdb.h>
 #include <signal.h>
+#include <poll.h>
+#include <errno.h>
+#include <strings.h>
 typedef pthread_mutex_t bt_mutex_t;
 typedef pthread_cond_t bt_cond_t;
 #define BT_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
@@ -514,7 +518,10 @@ static bt_str bt_shell_output(bt_str cmd) {
     return (bt_str){p, (int64_t)n};
 }
 
-/* ---------- TCP sockets: handles are small integers, -1 means failure ---------- */
+/* ---------- networking: TCP, TLS and WebSockets ----------
+   Every connection is an i64 handle: the socket's number. Sockets that need more than a plain fd (TLS, or a
+   WebSocket's framing state) also get an entry in a small table, keyed by that number, so tcp_send / tcp_recv /
+   tcp_close work on plain and encrypted connections alike. -1 means failure. */
 static void bt_net_init(void) {
     static int done;
     if (done) return;
@@ -525,6 +532,216 @@ static void bt_net_init(void) {
     signal(SIGPIPE, SIG_IGN);          /* a closed peer makes send() fail instead of killing the program */
 #endif
 }
+
+/* TLS comes from OpenSSL (1.1 or 3), loaded the first time a program opens an encrypted connection, so programs
+   that never do don't depend on it and building needs no OpenSSL headers. */
+typedef struct {
+    int ok;
+    void *ctx;
+    int (*init_ssl)(uint64_t, const void *);
+    const void *(*client_method)(void);
+    void *(*ctx_new)(const void *);
+    int (*ctx_default_paths)(void *);
+    int (*ctx_load_locations)(void *, const char *, const char *);
+    void (*ctx_set_verify)(void *, int, void *);
+    void *(*ssl_new)(void *);
+    int (*set_fd)(void *, int);
+    long (*ctrl)(void *, int, long, void *);
+    int (*set1_host)(void *, const char *);
+    int (*connect)(void *);
+    int (*read)(void *, void *, int);
+    int (*write)(void *, const void *, int);
+    int (*pending)(const void *);
+    int (*shutdown)(void *);
+    void (*free_ssl)(void *);
+    long (*verify_result)(const void *);
+} bt_ssl_api;
+static bt_ssl_api bt_ssl;
+static char bt_tls_error[256] = "";
+
+#if defined(_WIN32)
+typedef HMODULE bt_lib_t;
+static bt_lib_t bt_lib_open(const char *p) { return LoadLibraryExA(p, NULL, strchr(p, '\\') ? LOAD_WITH_ALTERED_SEARCH_PATH : 0); }
+static void *bt_lib_sym(bt_lib_t l, const char *n) { return (void *)GetProcAddress(l, n); }
+#else
+#include <dlfcn.h>
+typedef void *bt_lib_t;
+static bt_lib_t bt_lib_open(const char *p) { return dlopen(p, RTLD_NOW | RTLD_GLOBAL); }
+static void *bt_lib_sym(bt_lib_t l, const char *n) { return dlsym(l, n); }
+#endif
+
+static int bt_ssl_load(void) {
+    static int tried;
+    if (tried) return bt_ssl.ok;
+    tried = 1;
+    const char *env = getenv("BOLT_LIBSSL");
+    const char *names[] = {
+        env ? env : "",
+#if defined(_WIN32)
+        "libssl-3-x64.dll", "libssl-1_1-x64.dll",
+        "C:\\Program Files\\Git\\mingw64\\bin\\libssl-3-x64.dll",
+        "C:\\Program Files\\Git\\usr\\bin\\msys-ssl-3.dll",
+        "C:\\Program Files\\OpenSSL-Win64\\bin\\libssl-3-x64.dll",
+        "C:\\Program Files\\OpenSSL\\bin\\libssl-3-x64.dll",
+        "C:\\Strawberry\\c\\bin\\libssl-3-x64.dll",
+#elif defined(__APPLE__)
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+        "/opt/homebrew/lib/libssl.3.dylib", "/usr/local/lib/libssl.3.dylib", "/opt/local/lib/libssl.3.dylib",
+        "/opt/homebrew/opt/openssl@1.1/lib/libssl.1.1.dylib", "/usr/local/opt/openssl@1.1/lib/libssl.1.1.dylib",
+#else
+        "libssl.so.3", "libssl.so.1.1", "libssl.so",
+#endif
+    };
+    bt_lib_t lib = 0;
+    const char *found = NULL;
+    for (size_t i = 0; i < sizeof names / sizeof *names && !lib; i++)
+        if (names[i][0] && (lib = bt_lib_open(names[i]))) found = names[i];
+    if (!lib) {
+        snprintf(bt_tls_error, sizeof bt_tls_error, "OpenSSL was not found. %s",
+#if defined(_WIN32)
+                 "Install Git for Windows or OpenSSL (winget install ShiningLight.OpenSSL.Light), or set BOLT_LIBSSL "
+                 "to the path of libssl-3-x64.dll"
+#elif defined(__APPLE__)
+                 "Install it with: brew install openssl@3 (or set BOLT_LIBSSL to libssl.3.dylib)"
+#else
+                 "Install it with your package manager, for example: sudo apt install libssl3"
+#endif
+        );
+        return 0;
+    }
+    bt_ssl_api a;
+    memset(&a, 0, sizeof a);
+#define BT_SSYM(f, n) *(void **)&a.f = bt_lib_sym(lib, n)
+    BT_SSYM(init_ssl, "OPENSSL_init_ssl");
+    BT_SSYM(client_method, "TLS_client_method");
+    BT_SSYM(ctx_new, "SSL_CTX_new");
+    BT_SSYM(ctx_default_paths, "SSL_CTX_set_default_verify_paths");
+    BT_SSYM(ctx_load_locations, "SSL_CTX_load_verify_locations");
+    BT_SSYM(ctx_set_verify, "SSL_CTX_set_verify");
+    BT_SSYM(ssl_new, "SSL_new");
+    BT_SSYM(set_fd, "SSL_set_fd");
+    BT_SSYM(ctrl, "SSL_ctrl");
+    BT_SSYM(set1_host, "SSL_set1_host");
+    BT_SSYM(connect, "SSL_connect");
+    BT_SSYM(read, "SSL_read");
+    BT_SSYM(write, "SSL_write");
+    BT_SSYM(pending, "SSL_pending");
+    BT_SSYM(shutdown, "SSL_shutdown");
+    BT_SSYM(free_ssl, "SSL_free");
+    BT_SSYM(verify_result, "SSL_get_verify_result");
+#undef BT_SSYM
+    if (!a.client_method || !a.ctx_new || !a.ssl_new || !a.set_fd || !a.ctrl || !a.connect || !a.read ||
+        !a.write || !a.ctx_set_verify || !a.set1_host) {
+        snprintf(bt_tls_error, sizeof bt_tls_error, "%s is too old: Bolt needs OpenSSL 1.1 or newer", found);
+        return 0;
+    }
+    if (a.init_ssl) a.init_ssl(0, NULL);
+    a.ctx = a.ctx_new(a.client_method());
+    if (!a.ctx) { snprintf(bt_tls_error, sizeof bt_tls_error, "OpenSSL could not create a TLS context"); return 0; }
+    a.ctx_set_verify(a.ctx, 1 /* SSL_VERIFY_PEER */, NULL);
+    int have_ca = a.ctx_default_paths ? a.ctx_default_paths(a.ctx) : 0;
+    const char *cafile = getenv("SSL_CERT_FILE");
+    if (cafile && a.ctx_load_locations) a.ctx_load_locations(a.ctx, cafile, NULL);
+#if defined(_WIN32)
+    /* OpenSSL on Windows doesn't read the Windows certificate store: use the bundle shipped next to the DLL */
+    if (!cafile && a.ctx_load_locations && found && strchr(found, '\\')) {
+        char dir[1024]; snprintf(dir, sizeof dir, "%s", found);
+        char *slash = strrchr(dir, '\\'); if (slash) *slash = 0;
+        const char *rel[] = { "\\..\\etc\\ssl\\certs\\ca-bundle.crt", "\\..\\ssl\\certs\\ca-bundle.crt",
+                              "\\..\\..\\usr\\ssl\\certs\\ca-bundle.crt", "\\cacert.pem", "\\..\\cacert.pem" };
+        for (size_t i = 0; i < sizeof rel / sizeof *rel; i++) {
+            char p[1200]; snprintf(p, sizeof p, "%s%s", dir, rel[i]);
+            FILE *f = fopen(p, "rb");
+            if (f) { fclose(f); a.ctx_load_locations(a.ctx, p, NULL); break; }
+        }
+    }
+#endif
+    (void)have_ca;
+    a.ok = 1;
+    bt_ssl = a;
+    return 1;
+}
+
+/* connection table: TLS sessions and WebSocket state, keyed by socket number */
+typedef struct {
+    int64_t fd;
+    void *ssl;
+    int ws;                    /* 1 for a WebSocket */
+    int ws_client;             /* a client masks the frames it sends */
+    int ws_open;
+    int close_code;            /* the code of the close frame received, 0 if none */
+    char *rx; size_t rx_len, rx_cap;   /* bytes received but not yet returned (WebSockets) */
+    char *msg; size_t msg_len, msg_cap; /* a fragmented message being put together */
+} bt_conn;
+static bt_conn *bt_conns;
+static int bt_nconns, bt_cap_conns;
+static bt_mutex_t bt_conns_mu = BT_MUTEX_INIT;
+
+static bt_conn *bt_conn_find(int64_t fd) {
+    if (!bt_nconns) return NULL;
+    bt_mutex_lock(&bt_conns_mu);
+    bt_conn *r = NULL;
+    for (int i = 0; i < bt_nconns; i++) if (bt_conns[i].fd == fd) { r = &bt_conns[i]; break; }
+    bt_mutex_unlock(&bt_conns_mu);
+    return r;
+}
+static bt_conn *bt_conn_add(int64_t fd) {
+    bt_mutex_lock(&bt_conns_mu);
+    if (bt_nconns == bt_cap_conns) {
+        bt_cap_conns = bt_cap_conns ? bt_cap_conns * 2 : 16;
+        bt_conns = realloc(bt_conns, (size_t)bt_cap_conns * sizeof *bt_conns);
+        if (!bt_conns) exit(102);
+    }
+    bt_conn *c = &bt_conns[bt_nconns++];
+    memset(c, 0, sizeof *c);
+    c->fd = fd;
+    bt_mutex_unlock(&bt_conns_mu);
+    return c;
+}
+static void bt_conn_remove(int64_t fd) {
+    bt_mutex_lock(&bt_conns_mu);
+    for (int i = 0; i < bt_nconns; i++)
+        if (bt_conns[i].fd == fd) {
+            bt_conn *c = &bt_conns[i];
+            if (c->ssl) { bt_ssl.shutdown(c->ssl); bt_ssl.free_ssl(c->ssl); }
+            free(c->rx); free(c->msg);
+            bt_conns[i] = bt_conns[--bt_nconns];
+            break;
+        }
+    bt_mutex_unlock(&bt_conns_mu);
+}
+
+/* raw reads and writes, through TLS when the connection has it */
+static int bt_raw_recv(int64_t fd, bt_conn *c, char *p, int n) {
+    if (c && c->ssl) return bt_ssl.read(c->ssl, p, n);
+    return (int)recv((bt_sock_t)fd, p, n, 0);
+}
+static int64_t bt_raw_send(int64_t fd, bt_conn *c, const char *p, int64_t n) {
+    int64_t sent = 0;
+    while (sent < n) {
+        int chunk = (int)(n - sent > (1 << 30) ? (1 << 30) : n - sent);
+        int r = c && c->ssl ? bt_ssl.write(c->ssl, p + sent, chunk) : (int)send((bt_sock_t)fd, p + sent, chunk, 0);
+        if (r <= 0) return sent ? sent : -1;
+        sent += r;
+    }
+    return sent;
+}
+/* waits until the connection has data to read; timeout_ms < 0 waits forever. Returns 1 if readable. */
+static int bt_wait_readable(int64_t fd, bt_conn *c, int64_t timeout_ms) {
+    if (c && c->ssl && bt_ssl.pending && bt_ssl.pending(c->ssl) > 0) return 1;
+    if (c && c->ws && c->rx_len > 0) return 1;
+#if defined(_WIN32)
+    WSAPOLLFD p = { (SOCKET)fd, POLLRDNORM, 0 };
+    int r = WSAPoll(&p, 1, timeout_ms < 0 ? -1 : (int)(timeout_ms > 2000000000 ? 2000000000 : timeout_ms));
+#else
+    struct pollfd p = { (int)fd, POLLIN, 0 };
+    int r;
+    do r = poll(&p, 1, timeout_ms < 0 ? -1 : (int)(timeout_ms > 2000000000 ? 2000000000 : timeout_ms));
+    while (r < 0 && errno == EINTR);
+#endif
+    return r > 0;
+}
+
 static int64_t bt_tcp_connect(bt_str host, int64_t port) {
     bt_net_init();
     char *h = bt_tmp_cstr(host), ps[16]; snprintf(ps, sizeof ps, "%d", (int)port);
@@ -556,26 +773,321 @@ static int64_t bt_tcp_listen(int64_t port) {
 }
 static int64_t bt_tcp_accept(int64_t server) {
     bt_sock_t c = accept((bt_sock_t)server, NULL, NULL);
-    return c == BT_BAD_SOCK ? -1 : (int64_t)c;
+    if (c == BT_BAD_SOCK) return -1;
+    int one = 1; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+    return (int64_t)c;
 }
 static int64_t bt_tcp_send(int64_t sock, bt_str data) {
-    int64_t sent = 0;
-    while (sent < data.len) {
-        int64_t chunk = data.len - sent > (1 << 30) ? (1 << 30) : data.len - sent;
-        int r = (int)send((bt_sock_t)sock, data.ptr + sent, (int)chunk, 0);
-        if (r <= 0) return sent ? sent : -1;
-        sent += r;
-    }
-    return sent;
+    return bt_raw_send(sock, bt_conn_find(sock), data.ptr, data.len);
 }
 static bt_str bt_tcp_recv(int64_t sock, int64_t max) {
     if (max <= 0) max = 65536;
+    if (max > (1 << 30)) max = 1 << 30;
     char *p = bt_alloc((size_t)max);
-    int r = (int)recv((bt_sock_t)sock, p, (int)(max > (1 << 30) ? (1 << 30) : max), 0);
+    int r = bt_raw_recv(sock, bt_conn_find(sock), p, (int)max);
     if (r <= 0) { free(p); return (bt_str){"", 0}; }
     return (bt_str){p, r};
 }
-static void bt_tcp_close(int64_t sock) { if (sock >= 0) bt_sock_close((bt_sock_t)sock); }
+static bool bt_tcp_wait(int64_t sock, int64_t timeout_ms) { return bt_wait_readable(sock, bt_conn_find(sock), timeout_ms) != 0; }
+static void bt_ws_close(int64_t ws);
+static void bt_tcp_close(int64_t sock) {
+    if (sock < 0) return;
+    bt_conn *c = bt_conn_find(sock);
+    if (c && c->ws && c->ws_open) { bt_ws_close(sock); return; }
+    if (c) bt_conn_remove(sock);
+    bt_sock_close((bt_sock_t)sock);
+}
+
+/* tls_connect(host, port): an encrypted connection with the server's certificate checked against `host`. */
+static int64_t bt_tls_open(const char *host, int64_t port) {
+    if (!bt_ssl_load()) { fprintf(stderr, "tls: %s\n", bt_tls_error); return -1; }
+    int64_t fd = bt_tcp_connect((bt_str){host, (int64_t)strlen(host)}, port);
+    if (fd < 0) return -1;
+    void *ssl = bt_ssl.ssl_new(bt_ssl.ctx);
+    if (!ssl) { bt_sock_close((bt_sock_t)fd); return -1; }
+    bt_ssl.set_fd(ssl, (int)fd);
+    bt_ssl.ctrl(ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */, 0 /* name type: host_name */, (void *)host);
+    bt_ssl.set1_host(ssl, host);
+    if (bt_ssl.connect(ssl) != 1) {
+        long v = bt_ssl.verify_result ? bt_ssl.verify_result(ssl) : 0;
+        if (v) fprintf(stderr, "tls: the certificate of %s could not be verified (error %ld)%s\n", host, v,
+                       v == 20 ? "; set SSL_CERT_FILE to a CA bundle" : "");
+        bt_ssl.free_ssl(ssl); bt_sock_close((bt_sock_t)fd);
+        return -1;
+    }
+    bt_conn_add(fd)->ssl = ssl;
+    return fd;
+}
+static bool bt_tls_available(void) { return bt_ssl_load() != 0; }
+static int64_t bt_tls_connect(bt_str host, int64_t port) {
+    char *h = bt_tmp_cstr(host);
+    int64_t r = bt_tls_open(h, port);
+    free(h);
+    return r;
+}
+
+/* ---- SHA-1 and base64, for the WebSocket handshake ---- */
+static void bt_sha1(const unsigned char *data, size_t len, unsigned char out[20]) {
+    uint32_t h[5] = { 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0 };
+    size_t total = ((len + 8) / 64 + 1) * 64;
+    unsigned char *m = calloc(total, 1);
+    if (!m) exit(102);
+    memcpy(m, data, len); m[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++) m[total - 1 - i] = (unsigned char)(bits >> (8 * i));
+    for (size_t off = 0; off < total; off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++)
+            w[i] = (uint32_t)m[off + 4 * i] << 24 | (uint32_t)m[off + 4 * i + 1] << 16 |
+                   (uint32_t)m[off + 4 * i + 2] << 8 | m[off + 4 * i + 3];
+        for (int i = 16; i < 80; i++) { uint32_t x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]; w[i] = x << 1 | x >> 31; }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20) { f = (b & c) | (~b & d); k = 0x5A827999; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6; }
+            uint32_t t = (a << 5 | a >> 27) + f + e + k + w[i];
+            e = d; d = c; c = b << 30 | b >> 2; b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    free(m);
+    for (int i = 0; i < 5; i++) for (int j = 0; j < 4; j++) out[4 * i + j] = (unsigned char)(h[i] >> (24 - 8 * j));
+}
+static void bt_base64(const unsigned char *in, size_t n, char *out) {
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < n ? (uint32_t)in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0);
+        out[o++] = t[v >> 18 & 63]; out[o++] = t[v >> 12 & 63];
+        out[o++] = i + 1 < n ? t[v >> 6 & 63] : '=';
+        out[o++] = i + 2 < n ? t[v & 63] : '=';
+    }
+    out[o] = 0;
+}
+static void bt_ws_accept_key(const char *key, size_t klen, char out[32]) {
+    char buf[128]; unsigned char d[20];
+    if (klen > 60) klen = 60;
+    memcpy(buf, key, klen); memcpy(buf + klen, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", 36);
+    bt_sha1((const unsigned char *)buf, klen + 36, d);
+    bt_base64(d, 20, out);
+}
+static uint64_t bt_ws_rand(void) {           /* frame masks and handshake keys; masking needn't be secret */
+    static uint64_t s;
+    if (!s) s = (uint64_t)bt_clock_ns() ^ (uint64_t)(uintptr_t)&s ^ 0x9E3779B97F4A7C15ULL;
+    s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+    return s * 0x2545F4914F6CDD1DULL;
+}
+
+/* ---- WebSockets (RFC 6455) ---- */
+static int bt_ws_send_frame(int64_t fd, bt_conn *c, int op, const char *p, int64_t n) {
+    char h[14]; int hl = 0;
+    h[hl++] = (char)(0x80 | op);
+    int mask = c->ws_client ? 0x80 : 0;
+    if (n < 126) h[hl++] = (char)(mask | n);
+    else if (n < 65536) { h[hl++] = (char)(mask | 126); h[hl++] = (char)(n >> 8); h[hl++] = (char)n; }
+    else { h[hl++] = (char)(mask | 127); for (int i = 7; i >= 0; i--) h[hl++] = (char)(n >> (8 * i)); }
+    char *f = bt_alloc((size_t)(hl + 4 + n));
+    memcpy(f, h, (size_t)hl);
+    if (mask) {
+        uint32_t k = (uint32_t)bt_ws_rand();
+        unsigned char km[4] = { (unsigned char)k, (unsigned char)(k >> 8), (unsigned char)(k >> 16), (unsigned char)(k >> 24) };
+        memcpy(f + hl, km, 4); hl += 4;
+        for (int64_t i = 0; i < n; i++) f[hl + i] = (char)(p[i] ^ km[i & 3]);
+    } else memcpy(f + hl, p, (size_t)n);
+    int ok = bt_raw_send(fd, c, f, hl + n) == hl + n;
+    free(f);
+    return ok;
+}
+static void bt_ws_append(char **buf, size_t *len, size_t *cap, const char *p, size_t n) {
+    if (*len + n > *cap) {
+        *cap = (*len + n) * 2 + 256;
+        *buf = realloc(*buf, *cap);
+        if (!*buf) exit(102);
+    }
+    memcpy(*buf + *len, p, n); *len += n;
+}
+static void bt_ws_lost(int64_t fd, bt_conn *c) { c->ws_open = 0; (void)fd; }
+
+/* ws_recv: the next text or binary message. Answers pings and close frames itself. Returns "" on timeout or when
+   the connection has closed (ws_is_open tells which). */
+static bt_str bt_ws_recv(int64_t fd, int64_t timeout_ms) {
+    bt_conn *c = bt_conn_find(fd);
+    if (!c || !c->ws || !c->ws_open) return (bt_str){"", 0};
+    int64_t deadline = timeout_ms < 0 ? -1 : bt_clock_ns() / 1000000 + timeout_ms;
+    for (;;) {
+        /* a complete frame in the buffer? */
+        if (c->rx_len >= 2) {
+            unsigned char *b = (unsigned char *)c->rx;
+            int fin = b[0] & 0x80, op = b[0] & 15, masked = b[1] & 0x80;
+            uint64_t n = b[1] & 127; size_t hl = 2;
+            if (n == 126) { if (c->rx_len < 4) goto need; n = (uint64_t)b[2] << 8 | b[3]; hl = 4; }
+            else if (n == 127) {
+                if (c->rx_len < 10) goto need;
+                n = 0; for (int i = 0; i < 8; i++) n = n << 8 | b[2 + i];
+                hl = 10;
+            }
+            if (n > ((uint64_t)1 << 40)) { bt_ws_lost(fd, c); return (bt_str){"", 0}; }
+            size_t mk = hl; if (masked) hl += 4;
+            if (c->rx_len < hl + n) goto need;
+            char *p = c->rx + hl;
+            if (masked) for (uint64_t i = 0; i < n; i++) p[i] ^= (char)b[mk + (i & 3)];
+            bt_str result = {"", -1};
+            if (op == 8) {                               /* close: answer it, then report the end */
+                c->close_code = n >= 2 ? ((unsigned char)p[0] << 8 | (unsigned char)p[1]) : 1005;
+                if (c->ws_open) bt_ws_send_frame(fd, c, 8, p, n >= 2 ? 2 : 0);
+                c->ws_open = 0;
+                result.len = 0;
+            } else if (op == 9) {                        /* ping */
+                bt_ws_send_frame(fd, c, 10, p, (int64_t)n);
+            } else if (op == 10) {                       /* pong: nothing to do */
+            } else if (op == 1 || op == 2 || op == 0) {
+                if (op != 0) c->msg_len = 0;
+                bt_ws_append(&c->msg, &c->msg_len, &c->msg_cap, p, n);
+                if (fin) {
+                    char *m = bt_alloc(c->msg_len + 1);
+                    memcpy(m, c->msg, c->msg_len); m[c->msg_len] = 0;
+                    result = (bt_str){m, (int64_t)c->msg_len};
+                    c->msg_len = 0;
+                }
+            }
+            memmove(c->rx, c->rx + hl + n, c->rx_len - hl - n);
+            c->rx_len -= hl + n;
+            if (result.len >= 0) return result;
+            continue;
+        }
+    need:;
+        int64_t left = -1;
+        if (deadline >= 0) { left = deadline - bt_clock_ns() / 1000000; if (left < 0) left = 0; }
+        int ready = (c->ssl && bt_ssl.pending(c->ssl) > 0) || bt_wait_readable(fd, NULL, left);
+        if (!ready) return (bt_str){"", 0};                 /* timed out */
+        char tmp[16384];
+        int r = bt_raw_recv(fd, c, tmp, sizeof tmp);
+        if (r <= 0) { bt_ws_lost(fd, c); return (bt_str){"", 0}; }
+        bt_ws_append(&c->rx, &c->rx_len, &c->rx_cap, tmp, (size_t)r);
+    }
+}
+static bool bt_ws_send(int64_t fd, bt_str text) {
+    bt_conn *c = bt_conn_find(fd);
+    if (!c || !c->ws || !c->ws_open) return false;
+    if (!bt_ws_send_frame(fd, c, 1, text.ptr, text.len)) { bt_ws_lost(fd, c); return false; }
+    return true;
+}
+static int64_t bt_ws_close_code(int64_t fd) { bt_conn *c = bt_conn_find(fd); return c ? c->close_code : 0; }
+static bool bt_ws_is_open(int64_t fd) { bt_conn *c = bt_conn_find(fd); return c && c->ws && c->ws_open; }
+static void bt_ws_close(int64_t fd) {
+    bt_conn *c = bt_conn_find(fd);
+    if (!c) return;
+    if (c->ws && c->ws_open) {
+        c->ws_open = 0;
+        bt_ws_send_frame(fd, c, 8, "\x03\xe8", 2);         /* 1000: normal closure */
+    }
+    bt_conn_remove(fd);
+    bt_sock_close((bt_sock_t)fd);
+}
+
+/* ws_connect("wss://host[:port]/path") */
+static int64_t bt_ws_connect(bt_str url) {
+    char *u = bt_tmp_cstr(url);
+    int tls;
+    const char *rest;
+    if (!strncmp(u, "wss://", 6)) { tls = 1; rest = u + 6; }
+    else if (!strncmp(u, "ws://", 5)) { tls = 0; rest = u + 5; }
+    else { free(u); fprintf(stderr, "ws_connect: the URL must start with ws:// or wss://\n"); return -1; }
+    const char *slash = strchr(rest, '/'), *q = strchr(rest, '?');
+    if (!slash || (q && q < slash)) slash = q;
+    size_t hostlen = slash ? (size_t)(slash - rest) : strlen(rest);
+    char host[256];
+    if (hostlen == 0 || hostlen >= sizeof host) { free(u); return -1; }
+    memcpy(host, rest, hostlen); host[hostlen] = 0;
+    int64_t port = tls ? 443 : 80;
+    char *colon = strrchr(host, ':');
+    if (colon && !strchr(colon, ']')) { port = atol(colon + 1); *colon = 0; }
+    char path[2048];
+    snprintf(path, sizeof path, "%s%s", slash && *slash == '?' ? "/" : "", slash ? slash : "/");
+    free(u);
+    bt_net_init();
+    int64_t fd = tls ? bt_tls_open(host, port) : bt_tcp_connect((bt_str){host, (int64_t)strlen(host)}, port);
+    if (fd < 0) return -1;
+    bt_conn *c = bt_conn_find(fd);
+    if (!c) c = bt_conn_add(fd);
+    unsigned char kr[16]; uint64_t r1 = bt_ws_rand(), r2 = bt_ws_rand();
+    memcpy(kr, &r1, 8); memcpy(kr + 8, &r2, 8);
+    char key[32], want[32];
+    bt_base64(kr, 16, key);
+    bt_ws_accept_key(key, strlen(key), want);
+    char req[3000];
+    int n = snprintf(req, sizeof req,
+                     "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nUser-Agent: bolt\r\n\r\n", path, host, key);
+    if (bt_raw_send(fd, c, req, n) != n) { bt_tcp_close(fd); return -1; }
+    /* read the response headers; whatever follows them already belongs to the WebSocket */
+    char *buf = NULL; size_t len = 0, cap = 0; char *end = NULL;
+    while (!end) {
+        if (!bt_wait_readable(fd, c, 15000)) break;
+        char tmp[4096];
+        int r = bt_raw_recv(fd, c, tmp, sizeof tmp);
+        if (r <= 0) break;
+        bt_ws_append(&buf, &len, &cap, tmp, (size_t)r);
+        bt_ws_append(&buf, &len, &cap, "", 1); len--;
+        end = strstr(buf, "\r\n\r\n");
+        if (len > 65536) break;
+    }
+    int ok = end && (!strncmp(buf, "HTTP/1.1 101", 12) || !strncmp(buf, "HTTP/1.0 101", 12));
+    if (ok) {                                   /* check Sec-WebSocket-Accept */
+        int seen = 0;
+        for (char *line = strstr(buf, "\r\n"); line && line < end; line = strstr(line + 2, "\r\n")) {
+            char *l = line + 2;
+            if (!strncasecmp(l, "Sec-WebSocket-Accept:", 21)) {
+                l += 21; while (*l == ' ') l++;
+                seen = !strncmp(l, want, strlen(want));
+            }
+        }
+        ok = seen;
+    }
+    if (!ok) {
+        if (end) { *end = 0; fprintf(stderr, "ws_connect: the server refused the WebSocket: %.200s\n", buf); }
+        free(buf); bt_tcp_close(fd);
+        return -1;
+    }
+    c = bt_conn_find(fd);
+    c->ws = 1; c->ws_client = 1; c->ws_open = 1;
+    size_t used = (size_t)(end + 4 - buf);
+    if (len > used) bt_ws_append(&c->rx, &c->rx_len, &c->rx_cap, end + 4, len - used);
+    free(buf);
+    return fd;
+}
+
+/* ws_accept(conn, request): turn an accepted TCP connection whose HTTP request was read into a WebSocket. */
+static int64_t bt_ws_accept(int64_t fd, bt_str req) {
+    const char *k = NULL; size_t kl = 0;
+    for (int64_t i = 0; i + 18 < req.len; i++)
+        if ((req.ptr[i] == '\n') && !strncasecmp(req.ptr + i + 1, "Sec-WebSocket-Key:", 18)) {
+            k = req.ptr + i + 19;
+            while (k < req.ptr + req.len && *k == ' ') k++;
+            const char *e = k;
+            while (e < req.ptr + req.len && *e != '\r' && *e != '\n') e++;
+            kl = (size_t)(e - k);
+            break;
+        }
+    if (!k || kl == 0) {
+        const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        bt_raw_send(fd, bt_conn_find(fd), bad, (int64_t)strlen(bad));
+        return -1;
+    }
+    char acc[32], resp[256];
+    bt_ws_accept_key(k, kl, acc);
+    int n = snprintf(resp, sizeof resp, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                     "Connection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", acc);
+    bt_conn *c = bt_conn_find(fd);
+    if (!c) c = bt_conn_add(fd);
+    if (bt_raw_send(fd, c, resp, n) != n) return -1;
+    c = bt_conn_find(fd);
+    c->ws = 1; c->ws_client = 0; c->ws_open = 1;
+    return fd;
+}
 static _Thread_local uint64_t bt_rng = 0x9E3779B97F4A7C15ULL;
 static inline uint64_t bt_rand(void) {           /* xorshift64* */
     bt_rng ^= bt_rng >> 12; bt_rng ^= bt_rng << 25; bt_rng ^= bt_rng >> 27;

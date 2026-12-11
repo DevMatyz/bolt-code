@@ -4331,6 +4331,16 @@ class Gen:
             "tcp_send": ("bt_tcp_send", ["i64", "str"], "i64"),
             "tcp_recv": ("bt_tcp_recv", ["i64", "i64"], "str"),
             "tcp_close": ("bt_tcp_close", ["i64"], "void"),
+            "tcp_wait": ("bt_tcp_wait", ["i64", "i64"], "bool"),
+            "tls_connect": ("bt_tls_connect", ["str", "i64"], "i64"),
+            "tls_available": ("bt_tls_available", [], "bool"),
+            "ws_connect": ("bt_ws_connect", ["str"], "i64"),
+            "ws_accept": ("bt_ws_accept", ["i64", "str"], "i64"),
+            "ws_send": ("bt_ws_send", ["i64", "str"], "bool"),
+            "ws_recv": ("bt_ws_recv", ["i64", "i64"], "str"),
+            "ws_is_open": ("bt_ws_is_open", ["i64"], "bool"),
+            "ws_close": ("bt_ws_close", ["i64"], "void"),
+            "ws_close_code": ("bt_ws_close_code", ["i64"], "i64"),
         }
         if name in simple:
             cfn, pts, rt = simple[name]

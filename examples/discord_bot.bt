@@ -1,5 +1,6 @@
-// A Discord bot written in Bolt. It watches one channel and answers commands:
-//   !ping          -> pong (with the round-trip time)
+// A Discord bot written in Bolt. It is connected to Discord's real-time gateway over a WebSocket, so it sees
+// every message the moment it is sent and answers commands instantly:
+//   !ping          -> pong, with how long the gateway took to deliver your message
 //   !roll [sides]  -> a random number
 //   !fib n         -> the n-th Fibonacci number
 //   !help          -> the list of commands
@@ -9,20 +10,33 @@
 //    On the same page, turn on "Message Content Intent".
 // 2. OAuth2 > URL Generator: tick "bot", then "Send Messages" and "Read Message History"; open the URL to
 //    invite the bot to your server.
-// 3. In Discord, turn on Developer Mode (Settings > Advanced), right-click a channel > Copy Channel ID.
-// 4. Linux/macOS:  export DISCORD_TOKEN="..."  DISCORD_CHANNEL="1234..."
-//    Windows:      set DISCORD_TOKEN=...   and   set DISCORD_CHANNEL=1234...
-// 5. bolt run examples/discord_bot.bt
+// 3. Linux/macOS:  export DISCORD_TOKEN="..."      Windows:  set DISCORD_TOKEN=...
+//    Optional: DISCORD_CHANNEL=<id> to answer in one channel only (Developer Mode > right-click > Copy ID).
+// 4. bolt run examples/discord_bot.bt
 //
-// The bot asks Discord's REST API for new messages every two seconds, so it needs nothing but `curl`.
-// (Discord's real-time gateway would need a WebSocket library.)
+// Needs OpenSSL for the encrypted WebSocket (preinstalled on Linux; `brew install openssl@3` on macOS; comes with
+// Git for Windows) and curl for sending replies.
 import "http"
 import "json"
 
-const API = "https://discord.com/api/v10"
+// Discord's gateway and REST API. DISCORD_GATEWAY / DISCORD_API override them (the tests use a local mock).
+fn gateway_url() -> str {
+    let g = getenv("DISCORD_GATEWAY")
+    if len(g) > 0 { return g }
+    return "wss://gateway.discord.gg/?v=10&encoding=json"
+}
+
+fn api_url() -> str {
+    let a = getenv("DISCORD_API")
+    if len(a) > 0 { return a }
+    return "https://discord.com/api/v10"
+}
+
+// GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
+const INTENTS = 1 + 512 + 4096 + 32768
 
 fn auth(token: str) -> [str] {
-    return ["Authorization: Bot " + token, "User-Agent: DiscordBot (https://github.com/DevMatyz/bolt-code, 1.4)"]
+    return ["Authorization: Bot " + token, "User-Agent: DiscordBot (https://github.com/DevMatyz/bolt-code, 1.5)"]
 }
 
 fn fib(n: i64) -> i64 {
@@ -30,32 +44,35 @@ fn fib(n: i64) -> i64 {
     return fib(n - 1) + fib(n - 2)
 }
 
-fn reply(token: str, channel: str, to_id: str, text: str) {
-    var refm = json_obj()
-    refm = json_add_str(refm, "message_id", to_id)
-    var msg = json_obj()
-    msg = json_add_str(msg, "content", text)
-    msg = json_add_raw(msg, "message_reference", json_end(refm))
-    let r = http_post_json(API + "/channels/" + channel + "/messages", json_end(msg), auth(token))
-    if r.status != 200 { eprintln("send failed (" + to_str(r.status) + "): " + r.body) }
+fn is_number(s: str) -> bool {
+    if len(s) == 0 { return false }
+    for b in s { if b < '0' || b > '9' { return false } }
+    return true
+}
+
+// Discord ids encode the time a message was created, in milliseconds since 2015.
+fn snowflake_ms(id: str) -> i64 {
+    return (parse_i64(id) >> 22) + 1_420_070_400_000
 }
 
 // What to answer to `content`, or "" for messages that aren't commands.
-fn answer(content: str) -> str {
+fn answer(content: str, id: str) -> str {
     let words = split(trim(content), " ")
     let cmd = lower(words[0])
     if cmd == "!help" { return "Commands: `!ping`, `!roll [sides]`, `!fib n`, `!help`" }
-    if cmd == "!ping" { return "pong" }
+    if cmd == "!ping" {
+        let lag = time_unix() * 1000 - snowflake_ms(id)
+        return f"pong 🏓 (your message reached me about {max(lag, 0)} ms after you sent it)"
+    }
     if cmd == "!roll" {
         var sides = 6
-        if len(words) > 1 && len(words[1]) > 0 && len(words[1]) < 10 && is_number(words[1]) { sides = max(parse_i64(words[1]), 1) }
+        if len(words) > 1 && len(words[1]) < 10 && is_number(words[1]) { sides = max(parse_i64(words[1]), 1) }
         return f"🎲 {rand_int(1, sides + 1)} (1-{sides})"
     }
     if cmd == "!fib" {
         if len(words) < 2 || !is_number(words[1]) || len(words[1]) > 2 { return "usage: `!fib n` with n up to 90" }
         let n = min(parse_i64(words[1]), 90)
         let t0 = clock_ns()
-        // iterate for big n; the recursive version is there to show off Bolt's speed for small n
         var v = 0
         if n <= 40 { v = fib(n) } else {
             var a = 0
@@ -69,55 +86,102 @@ fn answer(content: str) -> str {
     return ""
 }
 
-fn is_number(s: str) -> bool {
-    if len(s) == 0 { return false }
-    for b in s { if b < '0' || b > '9' { return false } }
-    return true
+fn reply(token: str, channel: str, to_id: str, text: str) {
+    var refm = json_obj()
+    refm = json_add_str(refm, "message_id", to_id)
+    var msg = json_obj()
+    msg = json_add_str(msg, "content", text)
+    msg = json_add_raw(msg, "message_reference", json_end(refm))
+    let r = http_post_json(api_url() + "/channels/" + channel + "/messages", json_end(msg), auth(token))
+    if r.status != 200 { eprintln("send failed (" + to_str(r.status) + "): " + r.body) }
+}
+
+fn on_message(token: str, only_channel: str, d: str) {
+    if json_bool(json_get(json_get(d, "author"), "bot")) { return }
+    let channel = json_str(json_get(d, "channel_id"))
+    if len(only_channel) > 0 && channel != only_channel { return }
+    let content = json_str(json_get(d, "content"))
+    if !starts_with(content, "!") { return }
+    let id = json_str(json_get(d, "id"))
+    let text = answer(content, id)
+    if len(text) == 0 { return }
+    println(json_str(json_get(json_get(d, "author"), "username")) + ": " + content)
+    reply(token, channel, id, text)
+}
+
+fn heartbeat(ws: i64, seq: str) {
+    ws_send(ws, "{\"op\":1,\"d\":" + seq + "}")
+}
+
+// One gateway connection, from hello to disconnect. Returns the close code (0 if the connection just dropped).
+fn session(token: str, only_channel: str) -> i64 {
+    let ws = ws_connect(gateway_url())
+    if ws < 0 { return 0 }
+    let hello = ws_recv(ws, 15_000)
+    let interval = json_i64(json_get(json_get(hello, "d"), "heartbeat_interval"))
+    if interval <= 0 { ws_close(ws); return 0 }
+
+    var props = json_obj()
+    props = json_add_str(props, "os", os_name())
+    props = json_add_str(props, "browser", "bolt")
+    props = json_add_str(props, "device", "bolt")
+    var d = json_obj()
+    d = json_add_str(d, "token", token)
+    d = json_add_i64(d, "intents", INTENTS)
+    d = json_add_raw(d, "properties", json_end(props))
+    var identify = json_obj()
+    identify = json_add_i64(identify, "op", 2)
+    identify = json_add_raw(identify, "d", json_end(d))
+    ws_send(ws, json_end(identify))
+
+    var seq = "null"
+    // the first heartbeat goes after a random fraction of the interval, as Discord asks
+    var next_beat = clock_ns() / 1_000_000 + (rand_f64() * (interval as f64)) as i64
+    loop {
+        let now = clock_ns() / 1_000_000
+        if now >= next_beat {
+            heartbeat(ws, seq)
+            next_beat = now + interval
+        }
+        let msg = ws_recv(ws, max(next_beat - now, 0))
+        if !ws_is_open(ws) { break }
+        if len(msg) == 0 { continue }            // timeout: time for a heartbeat
+        let s = json_get(msg, "s")
+        if !json_is_null(s) { seq = trim(s) }
+        let op = json_i64(json_get(msg, "op"))
+        if op == 1 { heartbeat(ws, seq) }        // Discord asks for a heartbeat now
+        else if op == 7 || op == 9 { break }     // reconnect / invalid session: start over
+        else if op == 0 {
+            let t = json_str(json_get(msg, "t"))
+            if t == "READY" {
+                let user = json_get(json_get(msg, "d"), "user")
+                println("logged in as " + json_str(json_get(user, "username")) + "; type !help in a channel")
+            } else if t == "MESSAGE_CREATE" {
+                on_message(token, only_channel, json_get(msg, "d"))
+            }
+        }
+    }
+    let code = ws_close_code(ws)
+    ws_close(ws)
+    return code
 }
 
 fn main() {
     let token = getenv("DISCORD_TOKEN")
-    let channel = getenv("DISCORD_CHANNEL")
-    if len(token) == 0 || len(channel) == 0 {
-        eprintln("set DISCORD_TOKEN and DISCORD_CHANNEL first (see the top of this file)")
+    if len(token) == 0 {
+        eprintln("set DISCORD_TOKEN first (see the top of this file)")
         exit(1)
     }
     seed(clock_ns() as u64)
-    // start after the newest message, so old commands aren't answered again
-    let first = http_request("GET", API + "/channels/" + channel + "/messages?limit=1", auth(token), "")
-    if first.status != 200 {
-        eprintln("cannot read the channel (" + to_str(first.status) + "): " + first.body)
-        exit(1)
-    }
-    var last = "0"
-    let newest = json_items(first.body)
-    if len(newest) > 0 { last = json_str(json_get(newest[0], "id")) }
-    println("bot is running; type !help in the channel")
     loop {
+        let code = session(token, getenv("DISCORD_CHANNEL"))
+        if code == 4004 { eprintln("Discord rejected the token (4004): check DISCORD_TOKEN"); exit(1) }
+        if code == 4013 || code == 4014 {
+            eprintln("Discord refused the intents (" + to_str(code) + "): turn on Message Content Intent for the bot")
+            exit(1)
+        }
+        if len(getenv("DISCORD_ONCE")) > 0 { return }
+        eprintln("disconnected (code " + to_str(code) + "), reconnecting in 2 s")
         sleep_ms(2000)
-        let r = http_request("GET", API + "/channels/" + channel + "/messages?limit=50&after=" + last, auth(token), "")
-        if r.status == 429 {                         // rate limited: wait as long as Discord asks
-            sleep_ms((json_f64(json_get(r.body, "retry_after")) * 1000.0) as i64 + 100)
-            continue
-        }
-        if r.status != 200 { eprintln("poll failed (" + to_str(r.status) + ")"); continue }
-        let msgs = json_items(r.body)
-        // Discord lists the newest message first; answer in the order they were sent
-        var i = len(msgs) - 1
-        while i >= 0 {
-            let m = msgs[i]
-            let id = json_str(json_get(m, "id"))
-            if json_i64(json_get(m, "id")) > parse_i64(last) { last = id }
-            let from_bot = json_bool(json_get(json_get(m, "author"), "bot"))
-            let content = json_str(json_get(m, "content"))
-            if !from_bot && starts_with(content, "!") {
-                let text = answer(content)
-                if len(text) > 0 {
-                    println(json_str(json_get(json_get(m, "author"), "username")) + ": " + content)
-                    reply(token, channel, id, text)
-                }
-            }
-            i -= 1
-        }
     }
 }

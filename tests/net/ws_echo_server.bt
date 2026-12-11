@@ -1,0 +1,22 @@
+// WebSocket echo server for tests/run.py: echoes every message back in upper case, `bye` closes.
+import "http"
+fn main() {
+    let port = parse_i64(args()[1])
+    let server = tcp_listen(port)
+    println("ready")
+    var clients = 0
+    while clients < 2 {
+        let conn = tcp_accept(server)
+        let req = http_read_request(conn)
+        let ws = ws_accept(conn, req)
+        if ws < 0 { tcp_close(conn); continue }
+        clients += 1
+        loop {
+            let m = ws_recv(ws, -1)
+            if !ws_is_open(ws) { break }
+            if m == "bye" { ws_close(ws); break }
+            ws_send(ws, upper(m))
+        }
+    }
+    tcp_close(server)
+}

@@ -1,0 +1,5 @@
+handshake True
+(10, b'are you there')
+(1, b'FRAGMENTED MESSAGE')
+1MB 1 True
+close 8
