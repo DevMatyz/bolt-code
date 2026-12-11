@@ -1,64 +1,92 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="524" viewBox="0 0 800 524" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, Helvetica, Arial, sans-serif">
-<title id="t">How much faster Bolt is than Rust</title>
-<desc id="d">Rust time divided by Bolt time, per benchmark: mandelbrot 5.00x, matmul 2.97x, sieve 1.65x, strings 1.48x, hashmap 1.30x, fib 1.10x, sort (1 thread) 1.08x, nbody 0.98x, mandelbrot_par 5.03x, matmul_par 2.16x, sort (all cores) 2.06x, collatz_par 0.99x.</desc>
-<rect x="0.5" y="0.5" width="799" height="523" rx="12" fill="#ffffff" stroke="#d0d7de"/>
-<text x="28" y="40" font-size="20" font-weight="600" fill="#191919">How much faster Bolt is than Rust</text>
-<text x="28" y="64" font-size="13" fill="#666666">Rust’s time ÷ Bolt’s time for the same program with identical output, best of 10 runs. Higher is better.</text>
-<line x1="200.0" y1="108" x2="200.0" y2="336" stroke="#c2c2c2"/>
-<line x1="389.0909090909091" y1="108" x2="389.0909090909091" y2="336" stroke="#e7e7e7"/>
-<line x1="483.6363636363636" y1="108" x2="483.6363636363636" y2="336" stroke="#e7e7e7"/>
-<line x1="578.1818181818182" y1="108" x2="578.1818181818182" y2="336" stroke="#e7e7e7"/>
-<line x1="672.7272727272727" y1="108" x2="672.7272727272727" y2="336" stroke="#e7e7e7"/>
-<line x1="294.54545454545456" y1="108" x2="294.54545454545456" y2="336" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
-<line x1="200.0" y1="362" x2="200.0" y2="478" stroke="#c2c2c2"/>
-<line x1="389.0909090909091" y1="362" x2="389.0909090909091" y2="478" stroke="#e7e7e7"/>
-<line x1="483.6363636363636" y1="362" x2="483.6363636363636" y2="478" stroke="#e7e7e7"/>
-<line x1="578.1818181818182" y1="362" x2="578.1818181818182" y2="478" stroke="#e7e7e7"/>
-<line x1="672.7272727272727" y1="362" x2="672.7272727272727" y2="478" stroke="#e7e7e7"/>
-<line x1="294.54545454545456" y1="362" x2="294.54545454545456" y2="478" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
-<text x="200.0" y="498" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">0×</text>
-<text x="294.54545454545456" y="498" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">1×</text>
-<text x="389.0909090909091" y="498" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">2×</text>
-<text x="483.6363636363636" y="498" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">3×</text>
-<text x="578.1818181818182" y="498" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">4×</text>
-<text x="672.7272727272727" y="498" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">5×</text>
-<text x="300.54545454545456" y="99" font-size="12" fill="#666666">Rust = 1×</text>
-<text x="28" y="99" font-size="13" font-weight="600" fill="#191919">Single-threaded</text>
-<text x="188" y="128.5" font-size="13" text-anchor="end" fill="#191919">mandelbrot</text>
-<path d="M200,116.0 h469.04 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-469.04 z" fill="#257de0"/>
-<text x="681.0445393532642" y="128.5" font-size="13" font-weight="600" fill="#191919">5.00×</text>
-<text x="188" y="156.5" font-size="13" text-anchor="end" fill="#191919">matmul</text>
-<path d="M200,144.0 h277.03 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-277.03 z" fill="#257de0"/>
-<text x="489.0341951626355" y="156.5" font-size="13" font-weight="600" fill="#191919">2.97×</text>
-<text x="188" y="184.5" font-size="13" text-anchor="end" fill="#191919">sieve</text>
-<path d="M200,172.0 h151.59 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-151.59 z" fill="#257de0"/>
-<text x="363.59055118110234" y="184.5" font-size="13" font-weight="600" fill="#191919">1.65×</text>
-<text x="188" y="212.5" font-size="13" text-anchor="end" fill="#191919">strings</text>
-<path d="M200,200.0 h135.66 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-135.66 z" fill="#257de0"/>
-<text x="347.65537730243614" y="212.5" font-size="13" font-weight="600" fill="#191919">1.48×</text>
-<text x="188" y="240.5" font-size="13" text-anchor="end" fill="#191919">hashmap</text>
-<path d="M200,228.0 h118.83 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-118.83 z" fill="#257de0"/>
-<text x="330.83052127927476" y="240.5" font-size="13" font-weight="600" fill="#191919">1.30×</text>
-<text x="188" y="268.5" font-size="13" text-anchor="end" fill="#191919">fib</text>
-<path d="M200,256.0 h100.40 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-100.40 z" fill="#257de0"/>
-<text x="312.40154440154436" y="268.5" font-size="13" font-weight="600" fill="#191919">1.10×</text>
-<text x="188" y="296.5" font-size="13" text-anchor="end" fill="#191919">sort (1 thread)</text>
-<path d="M200,284.0 h98.39 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-98.39 z" fill="#257de0"/>
-<text x="310.39071566731144" y="296.5" font-size="13" font-weight="600" fill="#191919">1.08×</text>
-<text x="188" y="324.5" font-size="13" text-anchor="end" fill="#191919">nbody<tspan fill="#666666"> (tie)</tspan></text>
-<path d="M200,312.0 h88.78 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-88.78 z" fill="#257de0"/>
-<text x="300.7753976172311" y="324.5" font-size="13" font-weight="600" fill="#191919">0.98×</text>
-<text x="28" y="353" font-size="13" font-weight="600" fill="#191919">Multi-threaded (par for, 4 cores)</text>
-<text x="188" y="382.5" font-size="13" text-anchor="end" fill="#191919">mandelbrot_par</text>
-<path d="M200,370.0 h471.22 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-471.22 z" fill="#257de0"/>
-<text x="683.2153110047847" y="382.5" font-size="13" font-weight="600" fill="#191919">5.03×</text>
-<text x="188" y="410.5" font-size="13" text-anchor="end" fill="#191919">matmul_par</text>
-<path d="M200,398.0 h199.86 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-199.86 z" fill="#257de0"/>
-<text x="411.8636363636364" y="410.5" font-size="13" font-weight="600" fill="#191919">2.16×</text>
-<text x="188" y="438.5" font-size="13" text-anchor="end" fill="#191919">sort (all cores)</text>
-<path d="M200,426.0 h191.14 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-191.14 z" fill="#257de0"/>
-<text x="403.14181818181817" y="438.5" font-size="13" font-weight="600" fill="#191919">2.06×</text>
-<text x="188" y="466.5" font-size="13" text-anchor="end" fill="#191919">collatz_par<tspan fill="#666666"> (tie)</tspan></text>
-<path d="M200,454.0 h89.42 a4,4 0 0 1 4,4 v8 a4,4 0 0 1 -4,4 h-89.42 z" fill="#257de0"/>
-<text x="301.4225869142734" y="466.5" font-size="13" font-weight="600" fill="#191919">0.99×</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="694" viewBox="0 0 800 694" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, Helvetica, Arial, sans-serif">
+<title id="t">How much faster Bolt is than C and Rust</title>
+<desc id="d">Their time divided by Bolt time, per benchmark. fib: 34.47x faster than C, 38.93x faster than Rust; sort (1 thread): 6.54x faster than C, 1.11x faster than Rust; mandelbrot: 5.19x faster than C, 5.09x faster than Rust; matmul: 2.95x faster than C, 3.04x faster than Rust; sieve: 1.62x faster than C, 1.45x faster than Rust; hashmap: 1.44x faster than C, 1.79x faster than Rust; strings: 1.41x faster than C, 1.29x faster than Rust; nbody: 1.36x faster than C, 0.98x faster than Rust; sort (all cores): 12.17x faster than C, 2.01x faster than Rust; mandelbrot_par: 5.01x faster than C, 5.04x faster than Rust; matmul_par: 1.97x faster than C, 1.98x faster than Rust; collatz_par: 1.61x faster than C, 1.62x faster than Rust.</desc>
+<rect x="0.5" y="0.5" width="799" height="693" rx="12" fill="#ffffff" stroke="#d0d7de"/>
+<text x="28" y="40" font-size="20" font-weight="600" fill="#191919">How much faster Bolt is than C and Rust</text>
+<text x="28" y="64" font-size="13" fill="#666666">Their time ÷ Bolt’s time for the same program with identical output, best of 10 runs. Log scale; higher is better.</text>
+<rect x="28" y="80" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="46" y="90.5" font-size="13" fill="#191919">vs C (clang 22, -O3 -march=native)</text>
+<rect x="306.6" y="80" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="324.6" y="90.5" font-size="13" fill="#191919">vs Rust (opt-level=3, target-cpu=native)</text>
+<line x1="291.85" y1="138" x2="291.85" y2="438" stroke="#e7e7e7"/>
+<line x1="383.70" y1="138" x2="383.70" y2="438" stroke="#e7e7e7"/>
+<line x1="475.55" y1="138" x2="475.55" y2="438" stroke="#e7e7e7"/>
+<line x1="567.40" y1="138" x2="567.40" y2="438" stroke="#e7e7e7"/>
+<line x1="659.25" y1="138" x2="659.25" y2="438" stroke="#e7e7e7"/>
+<line x1="200.00" y1="138" x2="200.00" y2="438" stroke="#c2c2c2"/>
+<line x1="291.85" y1="472" x2="291.85" y2="620" stroke="#e7e7e7"/>
+<line x1="383.70" y1="472" x2="383.70" y2="620" stroke="#e7e7e7"/>
+<line x1="475.55" y1="472" x2="475.55" y2="620" stroke="#e7e7e7"/>
+<line x1="567.40" y1="472" x2="567.40" y2="620" stroke="#e7e7e7"/>
+<line x1="659.25" y1="472" x2="659.25" y2="620" stroke="#e7e7e7"/>
+<line x1="200.00" y1="472" x2="200.00" y2="620" stroke="#c2c2c2"/>
+<text x="200.00" y="640" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">1×</text>
+<text x="291.85" y="640" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">2×</text>
+<text x="383.70" y="640" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">4×</text>
+<text x="475.55" y="640" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">8×</text>
+<text x="567.40" y="640" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">16×</text>
+<text x="659.25" y="640" font-size="12" text-anchor="middle" fill="#666666" style="font-variant-numeric: tabular-nums">32×</text>
+<text x="28" y="670" font-size="12" fill="#666666">* fib: Bolt inlines the recursion into itself and LLVM then merges the repeated calls, so it makes far fewer calls. Each call is not faster.</text>
+<text x="28" y="131" font-size="13" font-weight="600" fill="#191919">Single-threaded</text>
+<text x="188" y="159.5" font-size="13" text-anchor="end" fill="#191919">fib*</text>
+<path d="M200.00,142 h465.09 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-465.09 z" fill="#257de0"/>
+<text x="675.09" y="152.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">34.5×</text>
+<path d="M200.00,156 h481.23 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-481.23 z" fill="#f47230"/>
+<text x="691.23" y="166.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">38.9×</text>
+<text x="188" y="197.5" font-size="13" text-anchor="end" fill="#191919">sort (1 thread)</text>
+<path d="M200.00,180 h244.77 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-244.77 z" fill="#257de0"/>
+<text x="454.77" y="190.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">6.54×</text>
+<path d="M200.00,194 h10.40 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-10.40 z" fill="#f47230"/>
+<text x="220.40" y="204.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.11×</text>
+<text x="188" y="235.5" font-size="13" text-anchor="end" fill="#191919">mandelbrot</text>
+<path d="M200.00,218 h214.33 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-214.33 z" fill="#257de0"/>
+<text x="424.33" y="228.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">5.19×</text>
+<path d="M200.00,232 h211.69 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-211.69 z" fill="#f47230"/>
+<text x="421.69" y="242.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">5.09×</text>
+<text x="188" y="273.5" font-size="13" text-anchor="end" fill="#191919">matmul</text>
+<path d="M200.00,256 h139.21 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-139.21 z" fill="#257de0"/>
+<text x="349.21" y="266.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">2.95×</text>
+<path d="M200.00,270 h143.44 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-143.44 z" fill="#f47230"/>
+<text x="353.44" y="280.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">3.04×</text>
+<text x="188" y="311.5" font-size="13" text-anchor="end" fill="#191919">sieve</text>
+<path d="M200.00,294 h60.09 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-60.09 z" fill="#257de0"/>
+<text x="270.09" y="304.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.62×</text>
+<path d="M200.00,308 h44.89 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-44.89 z" fill="#f47230"/>
+<text x="254.89" y="318.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.45×</text>
+<text x="188" y="349.5" font-size="13" text-anchor="end" fill="#191919">hashmap</text>
+<path d="M200.00,332 h44.73 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-44.73 z" fill="#257de0"/>
+<text x="254.73" y="342.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.44×</text>
+<path d="M200.00,346 h73.49 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-73.49 z" fill="#f47230"/>
+<text x="283.49" y="356.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.79×</text>
+<text x="188" y="387.5" font-size="13" text-anchor="end" fill="#191919">strings</text>
+<path d="M200.00,370 h41.42 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-41.42 z" fill="#257de0"/>
+<text x="251.42" y="380.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.41×</text>
+<path d="M200.00,384 h29.75 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-29.75 z" fill="#f47230"/>
+<text x="239.75" y="394.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.29×</text>
+<text x="188" y="425.5" font-size="13" text-anchor="end" fill="#191919">nbody</text>
+<path d="M200.00,408 h36.45 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-36.45 z" fill="#257de0"/>
+<text x="246.45" y="418.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.36×</text>
+<rect x="199.00" y="422" width="3" height="12" rx="1" fill="#f47230"/>
+<text x="208.00" y="432.0" font-size="12" fill="#666666">tie (0.98×)</text>
+<text x="28" y="465" font-size="13" font-weight="600" fill="#191919">Multi-threaded (par for, 4 cores)</text>
+<text x="188" y="493.5" font-size="13" text-anchor="end" fill="#191919">sort (all cores)</text>
+<path d="M200.00,476 h327.12 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-327.12 z" fill="#257de0"/>
+<text x="537.12" y="486.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">12.2×</text>
+<path d="M200.00,490 h88.66 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-88.66 z" fill="#f47230"/>
+<text x="298.66" y="500.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">2.01×</text>
+<text x="188" y="531.5" font-size="13" text-anchor="end" fill="#191919">mandelbrot_par</text>
+<path d="M200.00,514 h209.62 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-209.62 z" fill="#257de0"/>
+<text x="419.62" y="524.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">5.01×</text>
+<path d="M200.00,528 h210.31 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-210.31 z" fill="#f47230"/>
+<text x="420.31" y="538.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">5.04×</text>
+<text x="188" y="569.5" font-size="13" text-anchor="end" fill="#191919">matmul_par</text>
+<path d="M200.00,552 h85.62 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-85.62 z" fill="#257de0"/>
+<text x="295.62" y="562.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.97×</text>
+<path d="M200.00,566 h86.74 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-86.74 z" fill="#f47230"/>
+<text x="296.74" y="576.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.98×</text>
+<text x="188" y="607.5" font-size="13" text-anchor="end" fill="#191919">collatz_par</text>
+<path d="M200.00,590 h58.73 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-58.73 z" fill="#257de0"/>
+<text x="268.73" y="600.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.61×</text>
+<path d="M200.00,604 h59.70 a4.00,4.00 0 0 1 4.00,4.00 v4.00 a4.00,4.00 0 0 1 -4.00,4.00 h-59.70 z" fill="#f47230"/>
+<text x="269.70" y="614.0" font-size="12" font-weight="600" text-anchor="start" fill="#191919" style="font-variant-numeric: tabular-nums">1.62×</text>
 </svg>

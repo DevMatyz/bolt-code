@@ -1,0 +1,64 @@
+// `if has(m, k) { ... m[k] ... }` looks k up once, unless the block could change m or k.
+fn bump(m: {i64: i64}, k: i64) { m[k] = m[k] + 100 }
+
+fn main() {
+    var m: {i64: i64} = {}
+    for i in 0..50 { m[i * 3] = i }
+    var s = 0
+    for k in 0..200 {
+        if has(m, k) { s += m[k] } else { s -= 1 }
+    }
+    println(s)
+
+    // the block removes and inserts: m[k] must see the change
+    var t = 0
+    for k in 0..30 {
+        if has(m, k) {
+            t += m[k]
+            remove(m, k)
+            t += m[k] * 1000
+            m[k + 1000] = 5
+            t += m[k + 1000]
+        }
+    }
+    println(t, " ", len(m))
+
+    // a different map with the same name inside the block
+    var u = 0
+    for k in 30..60 {
+        if has(m, k) {
+            let outer = m[k]
+            var m: {i64: i64} = {}
+            m[k] = 7
+            u += m[k] * 100 + outer
+        }
+    }
+    println(u)
+
+    // changed through a function, and a key that changes inside the block
+    for k in 60..90 {
+        if has(m, k) {
+            bump(m, k)
+            u += m[k]
+        }
+    }
+    var key = 89
+    while key < 130 {
+        if has(m, key) {
+            key += 1
+            u += m[key]
+        } else {
+            key += 1
+        }
+    }
+    println(u)
+
+    // string keys
+    var names: {str: i64} = {}
+    for w in split("a b c a b a", " ") { names[w] += 1 }
+    var total = 0
+    for w in ["a", "b", "z"] {
+        if has(names, w) { total += names[w] * 10 }
+    }
+    println(total)
+}

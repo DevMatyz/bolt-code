@@ -63,6 +63,31 @@ static inline int64_t bt_vhsum(bt_vl v) {
     return r;
 #endif
 }
+static inline int64_t bt_vhmax(bt_vl v) {
+#if BT_HAS_BUILTIN(__builtin_reduce_max)
+    return __builtin_reduce_max(v);
+#else
+    int64_t r = v[0];
+    for (int l = 1; l < BT_VW; l++) if (v[l] > r) r = v[l];
+    return r;
+#endif
+}
+static inline int64_t bt_vhmin(bt_vl v) {
+#if BT_HAS_BUILTIN(__builtin_reduce_min)
+    return __builtin_reduce_min(v);
+#else
+    int64_t r = v[0];
+    for (int l = 1; l < BT_VW; l++) if (v[l] < r) r = v[l];
+    return r;
+#endif
+}
+/* a constant in every lane, written as a literal so the C compiler sees it (division by a constant
+   becomes multiplies and shifts) */
+#if BT_VW == 16
+#define BT_VCL(x) ((bt_vl){x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x})
+#else
+#define BT_VCL(x) ((bt_vl){x, x, x, x, x, x, x, x})
+#endif
 static inline bt_vd bt_vsqrt(bt_vd x) {
 #if BT_HAS_BUILTIN(__builtin_elementwise_sqrt)
     return __builtin_elementwise_sqrt(x);
@@ -390,6 +415,43 @@ static inline uint64_t bt_hash_str(bt_str s) {          /* 8 bytes per step */
     else if (n > 0) w = ((uint64_t)p[0] << 16) | ((uint64_t)p[n >> 1] << 8) | p[n - 1];
     return bt_hash_u64(h ^ w);
 }
+/* ---------- hash map control bytes ----------
+   A map keeps one control byte per slot: BT_CEMPTY, BT_CDEL (a deleted entry), or 7 bits of the key's
+   hash (0..127) for a full slot. A probe looks at 8 control bytes at once (one 64-bit word), so a lookup
+   compares keys only where those 7 bits match and stops at the first group with an empty slot. The
+   control array has 8 extra bytes at the end that mirror the first 8, so a group may start anywhere. */
+#define BT_CEMPTY 0x80
+#define BT_CDEL 0xFE
+#define BT_LO8 0x0101010101010101ULL
+#define BT_HI8 0x8080808080808080ULL
+static inline uint64_t bt_grp(const uint8_t *c) {
+    uint64_t g; memcpy(&g, c, 8);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    g = __builtin_bswap64(g);                     /* byte k of the group is always bits 8k..8k+7 */
+#endif
+    return g;
+}
+/* candidate slots whose 7 hash bits equal h7 (may include a few false matches; keys are compared) */
+static inline uint64_t bt_grp_match(uint64_t g, uint64_t h7) {
+    uint64_t x = g ^ (BT_LO8 * h7); return (x - BT_LO8) & ~x & BT_HI8;
+}
+static inline uint64_t bt_grp_empty(uint64_t g) { return g & ~(g << 6) & BT_HI8; }   /* exactly the 0x80 bytes */
+static inline uint64_t bt_grp_free(uint64_t g) { return g & BT_HI8; }               /* empty or deleted */
+static inline uint64_t bt_grp_first(uint64_t bits) { return (uint64_t)__builtin_ctzll(bits) >> 3; }
+static inline void bt_ctrl_set(uint8_t *c, int64_t cap, uint64_t i, uint8_t v) {
+    c[i] = v; if (i < 8) c[cap + (int64_t)i] = v;
+}
+static inline uint8_t *bt_ctrl_new(int64_t cap) {
+    uint8_t *c = (uint8_t *)malloc((size_t)cap + 8);
+    if (!c) { fprintf(stderr, "out of memory\n"); exit(102); }
+    memset(c, BT_CEMPTY, (size_t)cap + 8); return c;
+}
+static inline uint64_t bt_ctrl_free_slot(const uint8_t *c, int64_t cap, uint64_t h) {
+    uint64_t mask = (uint64_t)cap - 1, i = h & mask, f;
+    while (!(f = bt_grp_free(bt_grp(c + i)))) i = (i + 8) & mask;
+    return (i + bt_grp_first(f)) & mask;
+}
+
 /* order-preserving float -> integer key (used by radix sort) */
 static inline uint64_t bt_fkey(double d) {
     uint64_t u; memcpy(&u, &d, 8); return (u >> 63) ? ~u : (u | 0x8000000000000000ULL);

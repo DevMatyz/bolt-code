@@ -8,7 +8,8 @@
 </p>
 
 <p align="center">
-  <img alt="version 1.2.0" src="https://img.shields.io/badge/version-1.2.0-111111?style=flat-square">
+  <img alt="version 1.3.0" src="https://img.shields.io/badge/version-1.3.0-111111?style=flat-square">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-111111?style=flat-square"></a>
   <img alt="Linux and macOS" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-111111?style=flat-square">
   <img alt="needs Python 3.8+ and clang or gcc" src="https://img.shields.io/badge/needs-Python%203.8%2B%20%C2%B7%20clang%20or%20gcc-111111?style=flat-square">
 </p>
@@ -45,9 +46,10 @@ fn main() {
 
 ## Why Bolt
 
-- **Fast.** Faster than the same program in Rust in 10 of 12 benchmarks, tied in the other 2, with identical
-  output. The compiler vectorizes loops LLVM can't, packs bool arrays into bits, and ships fast strings, hash maps
-  and sorting.
+- **Fast.** Faster than the same plain program in C in all 12 benchmarks, and faster than Rust in 11 (nbody is a
+  tie), with identical output. The compiler runs loop iterations side by side in SIMD lanes, interleaves loop nests,
+  packs bool arrays into bits and inlines recursion into itself, which clang and rustc don't do. It also ships a
+  radix sort, SwissTable-style hash maps and arena strings.
 - **Simple.** Type inference, structs, enums with `match`, f-strings, methods, modules. One file and one command
   to run it.
 - **Every core with one keyword.** `par for` spreads a loop over all cores, turns `total += x` into a safe
@@ -55,53 +57,68 @@ fn main() {
 - **Safe when you want it.** `--safe` adds bounds and division checks, hoisted out of hot loops so they cost
   almost nothing.
 
-## Faster than Rust
+## Faster than C and Rust
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-dark.svg">
-  <img alt="Bar chart of how much faster Bolt is than Rust. Single-threaded: mandelbrot 5.00x, matmul 2.97x, sieve 1.65x, strings 1.48x, hashmap 1.30x, fib 1.10x, sort 1.08x, nbody 0.98x (tie). Multi-threaded: mandelbrot_par 5.03x, matmul_par 2.16x, sort on all cores 2.06x, collatz_par 0.99x (tie)." src="assets/bench-light.svg" width="100%">
+  <img alt="Bar chart, log scale, of how much faster Bolt is than C and than Rust. Single-threaded: fib 34.5x faster than C and 38.9x faster than Rust (fewer calls, see note); sort 6.54x and 1.11x; mandelbrot 5.19x and 5.09x; matmul 2.95x and 3.04x; sieve 1.62x and 1.45x; hashmap 1.44x and 1.79x; strings 1.41x and 1.29x; nbody 1.36x and a tie. Multi-threaded: sort on all cores 12.2x and 2.01x; mandelbrot_par 5.01x and 5.04x; matmul_par 1.97x and 1.98x; collatz_par 1.61x and 1.62x." src="assets/bench-light.svg" width="100%">
 </picture>
 
-Same algorithm in both languages, identical output, best of 10 interleaved runs on a 4-core x86-64 VM, Rust at its
-fastest settings (`opt-level=3`, `target-cpu=native`). Bolt wins mandelbrot and matmul because the compiler runs
-loop iterations side by side in SIMD lanes and interleaves loop nests, which LLVM doesn't do for Rust; the sieve
-because it stores `[bool]` arrays as bits. Hand-written SIMD or bitsets in Rust would close those gaps; the point is
-that plain Bolt code gets there by itself. The [performance guide](docs/performance.md) explains every result.
+Same algorithm in all three languages, identical output, best of 10 interleaved runs on a 4-core x86-64 VM. C is
+compiled by the same clang 22 that Bolt uses, at `-O3 -march=native`. Rust uses its fastest settings
+(`opt-level=3`, `target-cpu=native`).
+
+**What "faster than C" means.** Bolt compiles to C, so anything Bolt does, a C programmer could also write by
+hand. The C programs here are the plain code people normally write: the same loops as the Bolt version, the
+standard `qsort`, a typical hand-written hash map. Bolt wins because its compiler rewrites plain code in ways
+clang won't:
+
+- it runs 16 loop iterations at once in SIMD lanes (mandelbrot, collatz);
+- it interleaves loop nests (matmul);
+- it stores `[bool]` arrays as bits (sieve);
+- it inlines recursion into itself (fib, which then makes far fewer calls).
+
+Bolt's built-ins are also faster: a radix sort, SwissTable-style hash maps and arena strings. The
+[performance guide](docs/performance.md) explains every result and what it would take to match it by hand.
 
 <details>
 <summary><b>Full results table</b></summary>
 
-#### Single-threaded (Bolt vs Rust)
+#### Single-threaded
 
-`sort (1 thread)` was run with `BOLT_THREADS=1`.
+| benchmark | Bolt (s) | Bolt --safe (s) | C (s) | Rust (s) | Bolt vs C | Bolt vs Rust | same output |
+|---|---:|---:|---:|---:|---|---|---|
+| fib | 0.015 | 0.015 | 0.517 | 0.584 | **34.5x faster** ¹ | **38.9x faster** ¹ | yes |
+| sort (1 thread) | 0.453 | 0.467 | 2.961 | 0.505 | **6.54x faster** ² | **1.11x faster** ² | yes |
+| mandelbrot | 0.293 | 0.298 | 1.522 | 1.492 | **5.19x faster** ³ | **5.09x faster** ³ | yes |
+| matmul | 0.094 | 0.093 | 0.277 | 0.286 | **2.95x faster** ³ | **3.04x faster** ³ | yes |
+| sieve | 0.381 | 0.377 | 0.618 | 0.551 | **1.62x faster** ⁴ | **1.45x faster** ⁴ | yes |
+| hashmap | 0.477 | 0.474 | 0.689 | 0.856 | **1.44x faster** | **1.79x faster** | yes |
+| strings | 0.362 | 0.355 | 0.510 | 0.467 | **1.41x faster** | **1.29x faster** | yes |
+| nbody | 1.549 | 1.547 | 2.102 | 1.514 | **1.36x faster** ⁵ | tie (within noise) ⁵ | yes |
 
-| benchmark | Bolt (s) | Bolt --safe (s) | Rust (s) | Bolt vs Rust | same output |
-|---|---:|---:|---:|---|---|
-| mandelbrot | 0.298 | 0.297 | 1.491 | **5.01x faster** ³ | yes |
-| matmul | 0.109 | 0.104 | 0.324 | **2.97x faster** ³ | yes |
-| sieve | 0.381 | 0.376 | 0.627 | **1.65x faster** ² | yes |
-| strings | 0.306 | 0.312 | 0.452 | **1.48x faster** | yes |
-| hashmap | 0.722 | 0.708 | 0.938 | **1.30x faster** | yes |
-| fib | 0.518 | 0.515 | 0.572 | **1.10x faster** | yes |
-| sort (1 thread) | 0.470 | 0.475 | 0.509 | **1.08x faster** | yes |
-| nbody | 1.549 | 1.552 | 1.520 | tie (within noise) | yes |
+#### Multi-threaded (Bolt `par for` vs C pthreads vs Rust `std::thread::scope`)
 
-#### Multi-threaded (Bolt `par for` vs Rust `std::thread::scope`)
+| benchmark | Bolt (s) | Bolt --safe (s) | C (s) | Rust (s) | Bolt vs C | Bolt vs Rust | same output |
+|---|---:|---:|---:|---:|---|---|---|
+| sort (automatic, all cores) | 0.244 | 0.233 | 2.969 | 0.491 | **12.2x faster** ² | **2.01x faster** ² | yes |
+| mandelbrot_par | 0.076 | 0.076 | 0.381 | 0.383 | **5.01x faster** ³ | **5.04x faster** ³ | yes |
+| matmul_par | 0.060 | 0.061 | 0.118 | 0.119 | **1.97x faster** ³ | **1.98x faster** ³ | yes |
+| collatz_par | 0.256 | 0.257 | 0.411 | 0.414 | **1.61x faster** ³ | **1.62x faster** ³ | yes |
 
-| benchmark | Bolt (s) | Bolt --safe (s) | Rust (s) | Bolt vs Rust | same output |
-|---|---:|---:|---:|---|---|
-| mandelbrot_par | 0.076 | 0.076 | 0.382 | **5.04x faster** ³ | yes |
-| matmul_par | 0.064 | 0.066 | 0.138 | **2.16x faster** ³ | yes |
-| sort (automatic, all cores) | 0.250 | 0.247 | 0.516 | **2.07x faster** ¹ | yes |
-| collatz_par | 0.421 | 0.422 | 0.416 | tie (within noise) | yes |
+¹ Bolt inlines a small recursive function into itself once, so `fib(n - 1) + fib(n - 2)` becomes `fib(n - 2) + fib(n - 3) + fib(n - 3) + fib(n - 4)`. `fib` has no side effects, so LLVM computes `fib(n - 3)` only once. The program makes far fewer calls: for `fib(32)`, 0.2 million against C's 3.5 million (counted with callgrind), and the gap grows with `n`. Each call is no faster than in C. This shows what the compiler can do with plain recursive code, not how fast function calls are. Written by hand, the same rewrite would speed up C and Rust as well.
 
-¹ Bolt's `sort()` goes parallel by itself on big arrays. Rust's standard library has no parallel sort (the `rayon` crate has one), so this compares against Rust's single-threaded `sort_unstable`.
+² Each language's standard sort. Bolt's `sort()` is a radix sort and goes parallel by itself on big arrays. C's `qsort` is a comparison sort that calls a function through a pointer for every comparison. Rust's `sort_unstable` is a fast single-threaded comparison sort; the standard library has no parallel sort (the `rayon` crate has one). This compares the libraries, not the generated code: a radix sort written in C would be about as fast as Bolt's. `sort (1 thread)` was run with `BOLT_THREADS=1`.
 
-² Bolt stores this `[bool]` array as bits, 8 per byte, because the compiler proved nothing can tell the difference (Bolt never hands out the address of an element). Rust's `Vec<bool>` must use a byte per element, so the 100 MB array is 12.5 MB in Bolt. Both programs are the same loop over a plain bool array; a hand-written Rust bitset would close the gap, but `vec![false; n]` cannot. The array is big enough that times depend on memory and page faults, which vary on a shared VM: across runs Bolt stayed at 0.38 s while Rust's best ranged from 0.63 s to 0.83 s (1.6x to 2.2x).
+³ Bolt runs 16 mandelbrot points or Collatz numbers at once in SIMD lanes, inlining `steps()` into the vector loop for collatz. It unroll-and-jams matmul's loop nest so each value loaded from memory is used several times ([how](docs/performance.md#mandelbrot-from-a-tie-to-5x-faster)). LLVM does none of this by itself, so the identical plain loops in C and Rust don't get it. The output stays bit-identical. Hand-written SIMD intrinsics or hand-blocked loops in C or Rust would close the gap.
 
-³ Bolt runs 16 mandelbrot points at once in SIMD lanes, and unroll-and-jams matmul's loop nest so each value loaded from memory is used several times ([how](docs/performance.md#mandelbrot-from-a-tie-to-5x-faster)). LLVM does neither by itself, so Rust's identical plain loops don't get them. The output stays bit-identical. Hand-written SIMD or hand-blocked loops in Rust would close the gap. matmul's times vary more between runs on this VM: across three runs Bolt was 3.0x to 3.5x faster single-threaded and 1.95x to 2.3x faster with `par for`.
+⁴ Bolt stores this `[bool]` array as bits, 8 per byte, because the compiler proved nothing can tell the difference (Bolt never hands out the address of an element). C's `bool` array and Rust's `Vec<bool>` use a byte per element, so the 100 MB array is 12.5 MB in Bolt. A hand-written bitset in C or Rust would close the gap. Times depend on memory and page faults, which vary on a shared VM: Rust's best has ranged from 0.55 s to 0.83 s across runs.
 
-Reproduce with `python3 bench/run.py` (sources in `bench/bolt/` and `bench/rust/`).
+⁵ Bolt and Rust compile nbody to nearly the same machine code and both run at the CPU's limit for its chain of dependent operations, so they tie ([why](docs/performance.md#nbody-a-tie-with-rust-and-faster-than-c)). The plain C version is slower because clang doesn't fully unroll its loops over the 5 bodies. With `#pragma clang loop unroll(full)` added, C takes 1.86 s, still 1.2x slower than Bolt.
+
+On this shared VM, differences under about 5% are noise. The memory-heavy benchmarks (strings, hashmap, sieve) can vary by 10% between runs: in a second run, strings was 1.28x faster than C and 1.31x faster than Rust.
+
+Reproduce with `python3 bench/run.py` (sources in `bench/bolt/`, `bench/c/` and `bench/rust/`).
 
 </details>
 
@@ -171,7 +188,7 @@ fn main() {
 - **Control flow:** `if / else if / else`, `while`, `loop`, `for i in 0..n step k`, `for i, x in array`, `for k, v in map`, `par for`
 - **Functions** with method-call syntax (`xs.push(1)`, `p.dist()`, `s.trim().upper()`)
 - **Batteries:** strings (`split`, `join`, `find`, `substr`, `trim`, ...), math, file and stdin I/O, args,
-  random numbers, timing, O(n) parallel radix `sort`, fast hash maps, arena-allocated strings
+  random numbers, timing, O(n) parallel radix `sort`, SwissTable-style hash maps, arena-allocated strings
 - **Modules** with `import "file"` and **C interop** with `extern fn`
 - **Multi-core in one keyword:** `par for i in 0..n { ... }` with automatic reductions and compile-time data-race checks
 - **Two build modes:** fastest by default, or `--safe` with bounds and division checks (hoisted out of loops, so nearly free)
@@ -179,8 +196,10 @@ fn main() {
 - **Compile-time array lengths:** arrays made from literals that never change size get constant `len()`, fully
   unrolled loops, inlined helpers and stack storage, automatically
 - **Packed bool arrays:** `[false; n]` is stored as bits when the compiler proves it's safe: 8x less memory
-- **Automatic loop optimizations:** loops with a data-dependent `while` run 16 iterations at once in SIMD lanes,
-  and matrix-style loop nests are unroll-and-jammed, both proven not to change the output
+- **Automatic loop optimizations:** loops with a data-dependent `while` (even one inside a called function) run
+  16 iterations at once in SIMD lanes, and matrix-style loop nests are unroll-and-jammed, both proven not to
+  change the output
+- **Recursion inlined into itself:** small recursive functions expose repeated calls that LLVM then merges
 
 ## Documentation
 
@@ -189,7 +208,7 @@ fn main() {
 | [Language guide](docs/guide.md) | The full language, start to finish |
 | [Standard library reference](docs/reference.md) | Every built-in function |
 | [CLI reference](docs/cli.md) | `bolt run / build / check / emit-c` and flags |
-| [Performance & benchmarks](docs/performance.md) | Bolt vs Rust numbers, and why |
+| [Performance & benchmarks](docs/performance.md) | Bolt vs C and Rust numbers, and why |
 | [examples/](examples) | Runnable programs: calculator (enums, match, tests), fizzbuzz, word count, game of life, guessing game, parallel primes, modules, C interop |
 
 ## Project layout
@@ -201,14 +220,18 @@ compiler/runtime.h    the runtime (strings arena, thread pool, I/O) included in 
 lib/                  standard library modules written in Bolt (import "strings")
 examples/             example programs
 tests/                regression tests: tests/run.sh
-bench/                Bolt vs Rust benchmarks: python3 bench/run.py (chart: bench/chart.py)
+bench/                Bolt vs C vs Rust benchmarks: python3 bench/run.py (chart: bench/chart.py)
 assets/               logo and benchmark charts
 docs/                 documentation
 ```
 
 ## Status & limitations
 
-Bolt 1.2 is a complete, usable language for command-line tools, algorithms, simulations, data crunching and
+Bolt 1.3 is a complete, usable language for command-line tools, algorithms, simulations, data crunching and
 competitive programming. Things it does **not** have yet: generics, closures, general-purpose threads
 (`par for` covers data parallelism), and a package manager. Memory is freed at exit or with `free()`; there is no GC
 (see [Memory model](docs/guide.md#20-memory-model)).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

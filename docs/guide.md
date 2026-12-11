@@ -229,10 +229,19 @@ for px in 0..width {
 Bolt runs 16 iterations of the `for` at once (8 when the C backend is gcc), one per SIMD lane. The `while` keeps
 going as long as any lane still needs it, and lanes that are done keep their values. Each lane performs exactly
 the operations the plain loop would, in the same order, so the results are identical. This applies to a `for`
-over a range when its body uses only `i64`, `f64` and `bool` locals; `let`, assignment, `if` and `while`;
-arithmetic other than integer `/` and `%`; comparisons; `sqrt`, `abs`, `min` and `max`; and changes outer
-variables only with integer `+=` and `-=`. Anything else (array accesses, calls, `break`, casts from `f64` to
-`i64`) leaves the loop as it is. It made the mandelbrot benchmark 5x faster than Rust.
+over a range (or a `par for`, inside each thread's share of the range) when its body uses only:
+
+- `i64`, `f64` and `bool` locals; `let`, assignment, `if` and `while`;
+- arithmetic, comparisons, `sqrt`, `abs`, `min` and `max`; integer `/` and `%` only by a constant (`n % 2`,
+  `n / 10`);
+- calls of your own small functions written with the same pieces, which end in their only `return`. They are
+  inlined for all lanes at once, and the `while` may be inside them;
+- changes to outer variables only as integer sums (`count += 1`, `total -= x`) or running extremes
+  (`best = max(best, x)`, `low = min(low, x)`).
+
+Anything else (array accesses, `break`, `return` in the loop, casts from `f64` to `i64`, recursion) leaves the
+loop as it is. It made the mandelbrot benchmark 5x faster than C and Rust, and the collatz benchmark, whose
+`while` is in a helper function, 1.6x faster.
 
 **Interleaving loops in a nest (unroll-and-jam).** In a nest like matrix multiplication, each pass of the inner
 loop reads a whole row of `b` but uses each value only once:
@@ -339,6 +348,9 @@ fn normalize(var v: Vec2) -> Vec2 {   // `var` parameter: a mutable local copy
 ```
 
 - Functions can be declared in any order, and they can be recursive.
+  A small function that calls itself is inlined into itself once, so LLVM sees two levels of the recursion
+  at a time and can merge calls that repeat. This is why the `fib` benchmark runs 34x faster than in C: it makes
+  far fewer calls ([details](performance.md#fib-34x-faster-than-c-by-making-fewer-calls)).
 - Parameters are immutable unless marked `var`.
 - A function with a return type must return a value on every path. The compiler checks this.
 - **Method syntax:** `a.f(b, c)` is just `f(a, b, c)`. It works with your own functions and with builtins:
@@ -553,7 +565,8 @@ let squares = {1: 1, 2: 4, 3: 9} // {i64: i64}
 | `free(m)` | release the memory now |
 
 Keys may be any integer type, `bool` or `str`. Iteration order is unspecified.
-Maps are open-addressing hash tables, and they are fast. See [performance.md](performance.md).
+Maps are open-addressing hash tables that check 8 slots at a time, and they are fast. See
+[performance.md](performance.md#hash-maps-faster-than-c-and-rust).
 
 ## 14. Strings
 

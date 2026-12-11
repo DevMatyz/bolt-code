@@ -9,7 +9,7 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 
 # =============================================================================
@@ -1034,6 +1034,7 @@ class Gen:
         self.let_klen, self.param_klen, self.inline_fns = {}, {}, set()
         self.pack_lets, self.pack_params = set(), set()
         self.noalias_lets = set()
+        self.map_hits = []           # (map var, key var, C slot index) inside `if has(m, k)` blocks
         self.rptr = {}           # array C name -> restrict data pointer, inside an unroll-and-jammed nest
 
     # ------------------------------------------------------------- types
@@ -1245,7 +1246,7 @@ class Gen:
     # nothing can resize it (no push/pop/clear/free/remove, no alias that could), so its length
     # can never change. Parameters get a known length when every call passes the same one.
     ARR_READERS = {"len", "sort", "reverse", "copy", "last", "join"}
-    UNROLL_MAX, UNROLL_BUDGET, INLINE_MAX, STACK_MAX = 16, 2000, 400, 64
+    UNROLL_MAX, UNROLL_BUDGET, INLINE_MAX, STACK_MAX, SELFREC_MAX = 16, 2000, 400, 64, 150
 
     def cfold(self, e, local=lambda name: False, seen=()):
         """Fold an integer expression built from literals and constants (None if not constant)."""
@@ -1595,8 +1596,28 @@ class Gen:
             return False
         self.inline_fns = {f for (f, _) in self.param_klen
                            if f != "main" and sizes[f] <= self.INLINE_MAX and not reaches(f, f)}
+        # small functions that call themselves get one level of recursion inlined (see compile_fn)
+        bodies = {d.name: d.body for d in self.decls if d.kind == "fn"}
+        self.selfrec_fns = {f for f in calls if f != "main" and f in calls[f] and sizes[f] <= self.SELFREC_MAX
+                            and not self.has_kind(bodies[f], "par_for")}
 
     def compile_fn(self, d):
+        """Compile one function to C. A small function that calls itself (in self.selfrec_fns) is emitted
+        twice: f_name, whose calls to itself go to an always-inlined copy f_name__r, whose calls go back to
+        f_name. That inlines one level of the recursion: half as many calls, and the C compiler sees two
+        levels at once, so it can merge repeated calls of a function without side effects (fib(n - 1) +
+        fib(n - 2) evaluates fib(n - 3) twice). Both copies are compiled from the same code."""
+        if d.name not in getattr(self, "selfrec_fns", ()):
+            return self.compile_fn1(d)
+        copy = self.compile_fn1(d, suffix="__r")
+        self.self_redirect = d.name
+        try:
+            main = self.compile_fn1(d)
+        finally:
+            self.self_redirect = None
+        return copy + main
+
+    def compile_fn1(self, d, suffix=""):
         params, ret, _ = self.funcs[d.name]
         self.cur_fn = (d.name, ret)
         self.body, self.ind = [], 1
@@ -1612,10 +1633,57 @@ class Gen:
         self.block_stmts(d.body.stmts)
         if ret != "void" and not self.returns(d.body):
             err(d, f"function '{d.name}' must return a value of type {tstr(ret)} on every path")
-        inl = "inline __attribute__((always_inline)) " if d.name in self.inline_fns else ""
-        sig = f"static {inl}{self.ctype(ret)} f_{d.name}({', '.join(cps) or 'void'})"
+        inl = "inline __attribute__((always_inline)) " if d.name in self.inline_fns or suffix else ""
+        sig = f"static {inl}{self.ctype(ret)} f_{d.name}{suffix}({', '.join(cps) or 'void'})"
         self.protos.append(sig + ";")
         return sig + " {\n" + "\n".join(self.body) + "\n}\n"
+
+    MAP_READERS = {"has", "len"}
+
+    def has_fusion(self, s):
+        """For `if has(m, k) { ... }` whose block reads m[k]: (map var, key var, map type, C name of the
+        slot index) when the block can't change m, k or where m keeps its entries, else None."""
+        c = s.cond
+        if c.kind != "call" or c.name != "has" or len(c.args) != 2 or c.args[0].kind != "name" or \
+                c.args[1].kind != "name" or "has" in self.funcs or self.lookup("has") is not None:
+            return None
+        mn, kn = c.args[0].name, c.args[1].name
+        mv, kv = self.lookup(mn), self.lookup(kn)
+        if mv is None or kv is None or not is_map(mv.ty) or mv.cap or mn == kn:
+            return None
+        reads, ok = [False], [True]
+
+        def walk(n):
+            if isinstance(n, (list, tuple)):
+                for x in n:
+                    walk(x)
+                return
+            if not isinstance(n, N) or not ok[0]:
+                return
+            if n.kind in ("par_for", "fn"):
+                ok[0] = False
+                return
+            if n.kind == "assign":
+                t = n.target
+                while t.kind in ("index", "field"):
+                    t = t.base
+                if t.kind == "name" and t.name in (mn, kn):
+                    ok[0] = False
+                    return
+            if n.kind == "index" and n.base.kind == "name" and n.base.name == mn and \
+                    n.idx.kind == "name" and n.idx.name == kn:
+                reads[0] = True
+            if n.kind == "call" and any(a.kind == "name" and a.name == mn for a in n.args) and \
+                    (n.name not in self.MAP_READERS or n.name in self.funcs):
+                ok[0] = False
+                return
+            for key, v in n.__dict__.items():
+                if key not in ("kind", "line", "col", "file"):
+                    walk(v)
+        walk(s.then)
+        if not (ok[0] and reads[0]):
+            return None
+        return mv, kv, mv.ty, self.tmp("f")
 
     def returns(self, n):
         if n.kind == "return":
@@ -1692,9 +1760,22 @@ class Gen:
             c, _ = self.expr(s.expr)
             self.emit(f"(void)({c});" if s.expr.kind != "call" else f"{c};")
         elif k == "if":
-            c = self.coerce(s.cond, "bool", "if condition")
-            self.emit(f"if ({self.strip(c)}) {{")
-            self.sub_block(s.then)
+            fuse = self.has_fusion(s)
+            if fuse:            # `if has(m, k) { ... m[k] ... }`: look k up once and read its slot
+                mv, kv, mt, f = fuse
+                self.emit("{")
+                self.ind += 1
+                self.emit(f"int64_t {f} = bt_{self.mangle(mt)}_find({mv.c}, {kv.c});")
+                self.emit(f"if ({f} >= 0) {{")
+                self.map_hits.append((mv, kv, f))
+                try:
+                    self.sub_block(s.then)
+                finally:
+                    self.map_hits.pop()
+            else:
+                c = self.coerce(s.cond, "bool", "if condition")
+                self.emit(f"if ({self.strip(c)}) {{")
+                self.sub_block(s.then)
             node = s.els
             while node is not None:
                 if len(node.stmts) == 1 and node.stmts[0].kind == "if":
@@ -1708,6 +1789,9 @@ class Gen:
                     self.sub_block(node)
                     node = None
             self.emit("}")
+            if fuse:
+                self.ind -= 1
+                self.emit("}")
         elif k == "while":
             c = self.coerce(s.cond, "bool", "while condition")
             self.emit(f"while ({self.strip(c)}) {{")
@@ -2073,8 +2157,14 @@ class Gen:
             nv.klen, nv.kval, nv.packed, nv.noalias = ov.klen, ov.kval, ov.packed, ov.noalias
             inner.append((nm, ov, nv))
         self.push()
-        lv = self.declare(s, s.var, ty, False)
-        self.sub_block(s.body)
+        if ty == "i64":        # the chunk loop is an ordinary range loop, so the loop optimizations apply
+            self.ind = 1
+            self.stmt(N("for_range", s, var=s.var, start=N("raw", s, code="_lo", ty="i64"),
+                        end=N("raw", s, code="_hi", ty="i64"), incl=False, step=None, body=s.body))
+            lv = None
+        else:
+            lv = self.declare(s, s.var, ty, False)
+            self.sub_block(s.body)
         body_lines = self.body
         self.body, self.ind, self.scopes, self.loop_depth, self.cur_fn, self.par_ok = saved
         ident = {"sum": "0", "*": "1", "&": "~0ULL", "|": "0", "^": "0"}
@@ -2109,10 +2199,13 @@ class Gen:
             ct = self.ctype(ov.ty)
             init = f"({ct}){red_ident(nv.red, ov.ty)}" if nv.red else f"_c->c_{nm}"
             out.append(f"    {ct} {nv.c} = {init};")
-        out.append(f"    for (int64_t _k = _lo; _k < _hi; _k++) {{")
-        out.append(f"        {self.ctype(ty)} {lv.c} = ({self.ctype(ty)})_k;")
-        out.extend(body_lines)
-        out.append("    }")
+        if lv is None:
+            out.extend(body_lines)
+        else:
+            out.append(f"    for (int64_t _k = _lo; _k < _hi; _k++) {{")
+            out.append(f"        {self.ctype(ty)} {lv.c} = ({self.ctype(ty)})_k;")
+            out.extend(body_lines)
+            out.append("    }")
         for nm, ov, nv in inner:
             if nv.red:
                 out.append("    " + red_comb(nv.red, f"_c->r_{nm}[_tid].v", nv.c))
@@ -2221,8 +2314,9 @@ class Gen:
         going while any lane still needs it, and lanes that are done keep their values (masked blends).
         Each lane executes exactly the scalar operations in the same order, so results are bit-identical.
         Applies when the body only uses i64/f64/bool locals, arithmetic, comparisons, if/while, sqrt/abs/
-        min/max and integer sums into outer variables (`count += 1`)."""
-        if getattr(s, "nospmd", False) or s.step is not None or s.incl or not self.has_kind(s.body, "while"):
+        min/max, calls of small functions built from the same (inlined for all lanes at once), and integer
+        sums, maximums and minimums into outer variables (`count += 1`, `best = max(best, x)`)."""
+        if getattr(s, "nospmd", False) or s.step is not None or s.incl or not self.spmd_has_while(s.body):
             return False
         lo, hi = self.fold(s.start), self.fold(s.end)
         if lo is not None and hi is not None and hi - lo < 32:
@@ -2241,29 +2335,42 @@ class Gen:
             raise NoOpt
         free, assigns = set(), {}
         self.par_scan(s.body, {s.var}, free, assigns)
-        reds = {}
+        reds, kinds = {}, {}
         for nm, nodes in assigns.items():
             v = self.lookup(nm)
-            if v is None or not v.mut or v.ty != "i64" or any(a.op not in ("+=", "-=") for a in nodes):
+            if v is None or not v.mut or v.ty != "i64":
+                raise NoOpt
+            mm = {self.minmax_reduction(a, nm) for a in nodes}
+            if all(a.op in ("+=", "-=") for a in nodes):
+                kinds[nm] = "sum"
+            elif len(mm) == 1 and None not in mm:
+                kinds[nm] = mm.pop()
+            else:
                 raise NoOpt
             reds[nm] = (self.tmp("r"), v)
         lo, hi, p, lv = self.tmp("lo"), self.tmp("hi"), self.tmp("p"), self.tmp("vv")
         self.emit("{")
         self.ind += 1
         self.emit(f"int64_t {lo} = {sc}, {hi} = {ec}, {p} = {lo};")
-        for acc, v in reds.values():
-            self.emit(f"bt_vl {acc} = (bt_vl){{0}};")
+        init = {"sum": "(bt_vl){0}", "max": "BT_VCL(INT64_MIN)", "min": "BT_VCL(INT64_MAX)"}
+        for nm, (acc, v) in reds.items():
+            self.emit(f"bt_vl {acc} = {init[kinds[nm]]};")
         self.emit(f"for (; {hi} - {p} >= BT_VW; {p} += BT_VW) {{")
         self.ind += 1
         self.emit(f"bt_vl {lv} = {p} + BT_LANES;")
-        self.vscopes, self.vreds, self.vwhile = [{s.var: (lv, "i64")}], reds, False
+        self.vscopes, self.vreds, self.vred_kind, self.vwhile = [{s.var: (lv, "i64")}], reds, kinds, False
+        self.vinl_stack = []
         self.vblock(s.body.stmts, None)
         if not self.vwhile:
             raise NoOpt
         self.ind -= 1
         self.emit("}")
-        for acc, v in reds.values():
-            self.emit(f"{v.c} += bt_vhsum({acc});")
+        for nm, (acc, v) in reds.items():
+            if kinds[nm] == "sum":
+                self.emit(f"{v.c} += bt_vhsum({acc});")
+            else:
+                cmp = ">" if kinds[nm] == "max" else "<"
+                self.emit(f"{{ int64_t _r = bt_vh{kinds[nm]}({acc}); if (_r {cmp} {v.c}) {v.c} = _r; }}")
         self.emit_range_loop(s, p, hi, ty)      # the last few iterations, one at a time
         self.ind -= 1
         self.emit("}")
@@ -2299,6 +2406,10 @@ class Gen:
                 if exp is None:
                     raise NoOpt
                 c, ty = self.vsplat({"f64": "0.0", "i64": "0", "bool": "0"}[exp], exp), exp
+            elif self.v_user_call(st.init):
+                c, ty = self.vinline(st.init, m)
+                if exp is not None and ty != exp:
+                    raise NoOpt
             else:
                 c, ty, var = self.vexpr(st.init, exp)
                 ty = self.concrete(ty)
@@ -2317,7 +2428,11 @@ class Gen:
             if loc is not None:
                 cn, ty = loc
                 val = st.value if st.op == "=" else N("bin", st, op=st.op[:-1], l=t, r=st.value)
-                c, vt, var = self.vexpr(val, ty)
+                if st.op == "=" and self.v_user_call(val):
+                    c, vt = self.vinline(val, m)
+                    var = True
+                else:
+                    c, vt, var = self.vexpr(val, ty)
                 if self.concrete(vt) != ty:
                     raise NoOpt
                 if not var:
@@ -2326,6 +2441,21 @@ class Gen:
                     self.emit(f"{cn} = {c};")
                 else:
                     self.emit(f"{cn} = {'BT_SELD' if ty == 'f64' else 'BT_SELL'}({m}, {c}, {cn});")
+            elif t.name in self.vreds and self.vred_kind[t.name] in ("max", "min"):
+                acc, _ = self.vreds[t.name]
+                kind = self.vred_kind[t.name]
+                if self.minmax_reduction(st, t.name) != kind:
+                    raise NoOpt
+                other = next(x for x in st.value.args if not (x.kind == "name" and x.name == t.name))
+                c, vt, var = self.vexpr(other, "i64")
+                if self.concrete(vt) != "i64":
+                    raise NoOpt
+                if not var:
+                    c = self.vsplat(c, "i64")
+                x = self.tmp("x")
+                better = f"((bt_vl)({x} {'>' if kind == 'max' else '<'} {acc}))"
+                self.emit(f"{{ bt_vl {x} = {c}; {acc} = BT_SELL({better if m is None else f'{m} & {better}'}, "
+                          f"{x}, {acc}); }}")
             elif t.name in self.vreds and st.op in ("+=", "-="):
                 acc, _ = self.vreds[t.name]
                 c, vt, var = self.vexpr(st.value, "i64")
@@ -2377,6 +2507,75 @@ class Gen:
             self.emit("}")
         else:
             raise NoOpt
+
+    def spmd_has_while(self, n, depth=0):
+        """Does n run a while loop, directly or in a function it calls?"""
+        if self.has_kind(n, "while"):
+            return True
+        if depth >= 3:
+            return False
+        return any(self.spmd_has_while(self.funcs[c][2].body, depth + 1) for c in self.called_fns(n)
+                   if c in self.funcs)
+
+    @staticmethod
+    def called_fns(n, out=None):
+        out = set() if out is None else out
+        if isinstance(n, (list, tuple)):
+            for x in n:
+                Gen.called_fns(x, out)
+        elif isinstance(n, N):
+            if n.kind == "call" and not getattr(n, "method", False):
+                out.add(n.name)
+            for key, v in n.__dict__.items():
+                if key not in ("kind", "line", "col", "file"):
+                    Gen.called_fns(v, out)
+        return out
+
+    def v_user_call(self, e):
+        return e.kind == "call" and not getattr(e, "method", False) and e.name in self.funcs and \
+            e.name not in self.externs and self.lookup(e.name) is None
+
+    def vinline(self, e, m):
+        """Inline a call of a small function for all lanes: its parameters become the argument vectors,
+        its statements run under the current lane mask m, and its final `return` gives the result. The
+        function must end in its only `return` and use only what vector code supports."""
+        if e.name in self.vinl_stack or len(self.vinl_stack) >= 4:
+            raise NoOpt
+        params, ret, d = self.funcs[e.name]
+        stmts = d.body.stmts
+        if ret not in self.SPMD_T or len(e.args) != len(params) or any(pt not in self.SPMD_T for _, pt, _ in params):
+            raise NoOpt
+        if not stmts or stmts[-1].kind != "return" or stmts[-1].value is None or self.has_kind(stmts[:-1], "return"):
+            raise NoOpt
+        pscope = {}
+        for a, (pn, pt, _) in zip(e.args, params):
+            c, t, var = self.vexpr(a, pt)
+            if self.concrete(t) != pt:
+                raise NoOpt
+            cn = self.tmp("vv")
+            self.emit(f"{self.SPMD_T[pt]} {cn} = {c if var else self.vsplat(c, pt)};")
+            pscope[pn] = (cn, pt)
+        rn = self.tmp("vv")
+        self.emit(f"{self.SPMD_T[ret]} {rn};")
+        # the function sees only its own parameters and locals (and global constants)
+        saved = (self.vscopes, self.vreds, self.scopes)
+        self.vscopes, self.vreds, self.scopes = [pscope, {}], {}, [{}]
+        self.vinl_stack.append(e.name)
+        try:
+            self.emit("{")
+            self.ind += 1
+            for st in stmts[:-1]:
+                self.vstmt(st, m)
+            c, t, var = self.vexpr(stmts[-1].value, ret)
+            if self.concrete(t) != ret:
+                raise NoOpt
+            self.emit(f"{rn} = {c if var else self.vsplat(c, ret)};")
+            self.ind -= 1
+            self.emit("}")
+        finally:
+            self.vscopes, self.vreds, self.scopes = saved
+            self.vinl_stack.pop()
+        return rn, ret
 
     def v_mentions(self, e):
         """Does e read a per-lane value? (Reading an outer variable the loop sums into is not allowed.)"""
@@ -2506,6 +2705,11 @@ class Gen:
         if lt != rt:
             raise NoOpt
         t = lt
+        if op in ("/", "%") and t == "i64":
+            d = None if rv else self.fold(e.r)
+            if not isinstance(d, int) or d in (0, -1) or abs(d) >= 2 ** 62:
+                raise NoOpt
+            return f"({lc if lv else self.vsplat(lc, t)} {op} BT_VCL({d}LL))", t, True
         if t in ("i64", "f64"):      # broadcast explicitly: C won't mix int64_t lanes with a long long scalar
             lc, rc = (lc if lv else self.vsplat(lc, t)), (rc if rv else self.vsplat(rc, t))
         if op in ("==", "!=", "<", "<=", ">", ">="):
@@ -3093,15 +3297,15 @@ class Gen:
             self.emit(f"{self.ctype(it)} {m} = {ic};")
             self.emit(f"for (int64_t {i} = 0; {i} < {m}->cap; {i}++) {{")
             self.ind += 1
-            self.emit(f"if ({m}->st[{i}] != 1) continue;")
+            self.emit(f"if ({m}->ctrl[{i}] >= 0x80) continue;")
             self.ind -= 1
             kv = self.declare(s, s.a, it[1], False)
             vv = self.declare(s, s.b, it[2], False) if s.b is not None else None
 
             def pre():
-                self.emit(f"{self.ctype(it[1])} {kv.c} = {m}->keys[{i}];")
+                self.emit(f"{self.ctype(it[1])} {kv.c} = {m}->e[{i}].k;")
                 if vv is not None:
-                    self.emit(f"{self.ctype(it[2])} {vv.c} = {m}->vals[{i}];")
+                    self.emit(f"{self.ctype(it[2])} {vv.c} = {m}->e[{i}].v;")
             self.loop_body(s.body, pre)
             self.emit("}")
             self.ind -= 1
@@ -3672,6 +3876,11 @@ class Gen:
                             "u8")
                 return f"((uint8_t)({bc}).ptr[{ic}])", "u8"
             if is_map(bt):
+                if self.map_hits and n.base.kind == "name" and n.idx.kind == "name":
+                    mv, kv = self.lookup(n.base.name), self.lookup(n.idx.name)
+                    for hm, hk, f in self.map_hits:
+                        if hm is mv and hk is kv:
+                            return f"({mv.c}->e[{f}].v)", bt[2]
                 kc = self.coerce(n.idx, bt[1], "map key")
                 return f"bt_{self.mangle(bt)}_get({bc}, {kc})", bt[2]
             err(n, f"cannot index into {tstr(bt)}")
@@ -3900,6 +4109,8 @@ class Gen:
                 err(n, f"'{name}' takes {len(params)} argument(s) but {len(args)} were given")
             cs = [self.coerce(a, pt, f"argument '{pn}' of {name}") for a, (pn, pt, _) in zip(args, params)]
             cname = f"f_{name}" if name in self.funcs else name
+            if name == getattr(self, "self_redirect", None):
+                cname += "__r"
             return f"{cname}({', '.join(cs)})", ret
         b = self.builtin(n, name, args, exp)
         if b is not None:
@@ -4170,8 +4381,8 @@ class Gen:
             if is_arr(t):
                 out.append(f"struct bt_{m}_s {{ {self.ctype(t[1])} *data; int64_t len, cap; }};")
             else:
-                out.append(f"struct bt_{m}_s {{ {self.ctype(t[1])} *keys; {self.ctype(t[2])} *vals; "
-                           f"uint8_t *st; uint64_t *hs; int64_t cap, len, used; }};")
+                out.append(f"typedef struct bt_{m}_e bt_{m}_e;")
+                out.append(f"struct bt_{m}_s {{ bt_{m}_e *e; uint8_t *ctrl; int64_t cap, len, used; }};")
         # structs in dependency order (by-value members must be complete)
         done, visiting = set(), set()
 
@@ -4365,79 +4576,99 @@ static void bt_{m}_reverse({ct} a) {{
 }}
 static void bt_{m}_free({ct} a) {{ if (a) {{ free(a->data); free(a); }} }}"""
         k, v = self.ctype(t[1]), self.ctype(t[2])
-        sk = t[1] == "str"   # string keys: cache each key's hash (cheap rehash, fast mismatch rejection)
+        sk = t[1] == "str"   # string keys: keep each key's hash (cheap rehash, fast mismatch rejection)
         if sk:
-            h, eq = "bt_hash_str(k)", "m->hs[i] == h && bt_str_eq(m->keys[i], k)"
+            h, eq = "bt_hash_str(k)", "m->e[j].h == h && bt_str_eq(m->e[j].k, k)"
+            old_h, set_h = "oe[j].h", "m->e[j].h = h;"
         else:
-            h, eq = "bt_hash_u64((uint64_t)k)", "m->keys[i] == k"
+            h, eq = "bt_hash_u64((uint64_t)k)", "m->e[j].k == k"
+            old_h, set_h = "bt_hash_u64((uint64_t)oe[j].k)", ""
         ka, va = self.mangle(("arr", t[1])), self.mangle(("arr", t[2]))
         need_keys = ("arr", t[1]) in self.gen_type_set
         need_vals = ("arr", t[2]) in self.gen_type_set
-        hs_alloc = "m->hs = bt_zalloc(16, 8);" if sk else "m->hs = NULL;"
-        old_h = "oh[j]" if sk else h.replace("k)", "ok[j])").replace("(uint64_t)k", "(uint64_t)ok[j]")
-        s = f"""static {ct} bt_{m}_new(void) {{
+        E = f"bt_{m}_e"
+        s = f"""struct {E} {{ {k} k; {"uint64_t h; " if sk else ""}{v} v; }};
+static {ct} bt_{m}_new(void) {{
     {ct} m = bt_alloc(sizeof *m); m->cap = 16; m->len = m->used = 0;
-    m->keys = bt_zalloc(16, sizeof({k})); m->vals = bt_zalloc(16, sizeof({v})); m->st = bt_zalloc(16, 1); {hs_alloc}
+    m->e = bt_zalloc(16, sizeof({E})); m->ctrl = bt_ctrl_new(16);
     return m;
 }}
 static inline int64_t bt_{m}_findh({ct} m, {k} k, uint64_t h) {{
-    uint64_t mask = (uint64_t)m->cap - 1, i = h & mask;
-    while (m->st[i]) {{
-        if (m->st[i] == 1 && {eq}) return (int64_t)i;
-        i = (i + 1) & mask;
+    uint64_t mask = (uint64_t)m->cap - 1, i = h & mask, h7 = h >> 57;
+    for (;;) {{
+        uint64_t g = bt_grp(m->ctrl + i);
+        for (uint64_t b = bt_grp_match(g, h7); b; b &= b - 1) {{
+            uint64_t j = (i + bt_grp_first(b)) & mask;
+            if ({eq}) return (int64_t)j;
+        }}
+        if (bt_grp_empty(g)) return -1;
+        i = (i + 8) & mask;
     }}
-    return -1;
 }}
 static inline int64_t bt_{m}_find({ct} m, {k} k) {{ return bt_{m}_findh(m, k, {h}); }}
 __attribute__((noinline)) static void bt_{m}_rehash({ct} m) {{
-    int64_t oc = m->cap, nc = (m->len * 2 + 2 > oc) ? oc * 2 : oc;
-    {k} *ok = m->keys; {v} *ov = m->vals; uint8_t *os = m->st; uint64_t *oh = m->hs; (void)oh;
-    m->keys = bt_zalloc((size_t)nc, sizeof({k})); m->vals = bt_zalloc((size_t)nc, sizeof({v}));
-    m->st = bt_zalloc((size_t)nc, 1); m->cap = nc; m->used = m->len;
-    {"m->hs = bt_zalloc((size_t)nc, 8);" if sk else ""}
-    uint64_t mask = (uint64_t)nc - 1;
-    for (int64_t j = 0; j < oc; j++) if (os[j] == 1) {{
-        uint64_t hh = {old_h}; uint64_t i = hh & mask;
-        while (m->st[i]) i = (i + 1) & mask;
-        m->st[i] = 1; m->keys[i] = ok[j]; m->vals[i] = ov[j]; {"m->hs[i] = hh;" if sk else ""}
+    int64_t oc = m->cap, nc = oc;
+    while ((m->len + 1) * 2 > nc) nc *= 2;   /* at most half full afterwards; deleted slots are dropped */
+    {E} *oe = m->e; uint8_t *oct = m->ctrl;
+    m->e = bt_zalloc((size_t)nc, sizeof({E})); m->ctrl = bt_ctrl_new(nc); m->cap = nc; m->used = m->len;
+    for (int64_t j = 0; j < oc; j++) if (oct[j] < 0x80) {{
+        uint64_t hh = {old_h}, i = bt_ctrl_free_slot(m->ctrl, nc, hh);
+        bt_ctrl_set(m->ctrl, nc, i, (uint8_t)(hh >> 57)); m->e[i] = oe[j];
     }}
-    free(ok); free(ov); free(os); free(oh);
+    free(oe); free(oct);
 }}
+static {v} *bt_{m}_insert({ct} m, {k} k, uint64_t h, uint64_t j) {{
+    if (m->ctrl[j] == BT_CEMPTY) {{          /* a deleted slot is reused without changing the load */
+        if (__builtin_expect((m->used + 1) * 4 > m->cap * 3, 0)) {{
+            bt_{m}_rehash(m);
+            j = bt_ctrl_free_slot(m->ctrl, m->cap, h);
+        }}
+        m->used++;
+    }}
+    bt_ctrl_set(m->ctrl, m->cap, j, (uint8_t)(h >> 57));
+    m->e[j].k = k; {set_h} memset(&m->e[j].v, 0, sizeof({v})); m->len++;
+    return &m->e[j].v;
+}}
+/* m[k] as a place: finds k, or inserts it with a zero value, in one probe */
 static inline {v} *bt_{m}_slot({ct} m, {k} k) {{
-    uint64_t h = {h};
-    int64_t f = bt_{m}_findh(m, k, h);
-    if (f >= 0) return &m->vals[f];
-    if ((m->used + 1) * 4 >= m->cap * 3) bt_{m}_rehash(m);
-    uint64_t mask = (uint64_t)m->cap - 1, i = h & mask;
-    while (m->st[i] == 1) i = (i + 1) & mask;
-    if (m->st[i] == 0) m->used++;
-    m->st[i] = 1; m->keys[i] = k; memset(&m->vals[i], 0, sizeof({v})); m->len++; {"m->hs[i] = h;" if sk else ""}
-    return &m->vals[i];
+    uint64_t h = {h}, mask = (uint64_t)m->cap - 1, i = h & mask, h7 = h >> 57, fr = UINT64_MAX;
+    for (;;) {{
+        uint64_t g = bt_grp(m->ctrl + i);
+        for (uint64_t b = bt_grp_match(g, h7); b; b &= b - 1) {{
+            uint64_t j = (i + bt_grp_first(b)) & mask;
+            if ({eq}) return &m->e[j].v;
+        }}
+        uint64_t f = bt_grp_free(g);
+        if (fr == UINT64_MAX && f) fr = (i + bt_grp_first(f)) & mask;
+        if (bt_grp_empty(g)) break;
+        i = (i + 8) & mask;
+    }}
+    return bt_{m}_insert(m, k, h, fr);
 }}
 static inline {v} bt_{m}_get({ct} m, {k} k) {{
     int64_t f = bt_{m}_find(m, k);
-    if (f >= 0) return m->vals[f];
+    if (f >= 0) return m->e[f].v;
     {v} z; memset(&z, 0, sizeof z); return z;
 }}
 static inline bool bt_{m}_has({ct} m, {k} k) {{ return bt_{m}_find(m, k) >= 0; }}
 static inline bool bt_{m}_del({ct} m, {k} k) {{
     int64_t f = bt_{m}_find(m, k);
     if (f < 0) return false;
-    m->st[f] = 2; m->len--; return true;
+    bt_ctrl_set(m->ctrl, m->cap, (uint64_t)f, BT_CDEL); m->len--; return true;
 }}
-static void bt_{m}_free({ct} m) {{ if (m) {{ free(m->keys); free(m->vals); free(m->st); free(m->hs); free(m); }} }}"""
+static void bt_{m}_free({ct} m) {{ if (m) {{ free(m->e); free(m->ctrl); free(m); }} }}"""
         if need_keys:
             s += f"""
 static bt_{ka} bt_{m}_keys({ct} m) {{
     bt_{ka} a = bt_{ka}_new(0);
-    for (int64_t i = 0; i < m->cap; i++) if (m->st[i] == 1) bt_{ka}_push(a, m->keys[i]);
+    for (int64_t i = 0; i < m->cap; i++) if (m->ctrl[i] < 0x80) bt_{ka}_push(a, m->e[i].k);
     return a;
 }}"""
         if need_vals:
             s += f"""
 static bt_{va} bt_{m}_values({ct} m) {{
     bt_{va} a = bt_{va}_new(0);
-    for (int64_t i = 0; i < m->cap; i++) if (m->st[i] == 1) bt_{va}_push(a, m->vals[i]);
+    for (int64_t i = 0; i < m->cap; i++) if (m->ctrl[i] < 0x80) bt_{va}_push(a, m->e[i].v);
     return a;
 }}"""
         return s
@@ -4578,9 +4809,9 @@ static void bt_{m}_psort({et} *d, int64_t n) {{
         if is_map(t):
             return f"""static void bt_print_{m}({ct} x) {{
     bt_putc('{{'); int first = 1;
-    for (int64_t i = 0; i < x->cap; i++) if (x->st[i] == 1) {{
+    for (int64_t i = 0; i < x->cap; i++) if (x->ctrl[i] < 0x80) {{
         if (!first) bt_pc(", "); first = 0;
-        {self.print_one(t[1], 'x->keys[i]')} bt_pc(": "); {self.print_one(t[2], 'x->vals[i]')}
+        {self.print_one(t[1], 'x->e[i].k')} bt_pc(": "); {self.print_one(t[2], 'x->e[i].v')}
     }}
     bt_putc('}}');
 }}"""

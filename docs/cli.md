@@ -81,7 +81,7 @@ backend is in use:
 
 ```
 $ bolt version
-bolt 1.2.0
+bolt 1.3.0
 C backend: /usr/local/lib/python3.13/site-packages/ziglang/zig cc (clang 22)
 ```
 
