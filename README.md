@@ -1,10 +1,28 @@
-# ⚡ Bolt
+<p align="center">
+  <img src="assets/logo.png" alt="Bolt" width="180">
+</p>
 
-**Bolt is a small, statically typed, compiled programming language built for raw speed and a short learning curve.**
-It reads like a mix of Rust, Go and Python. Bolt compiles through optimized C to native machine code, with no runtime,
-no garbage collector and no VM.
+<p align="center">
+  <b>A small, fast, compiled programming language that reads like a mix of Rust, Go and Python.</b><br>
+  Bolt compiles through optimized C to native machine code: no runtime, no garbage collector, no VM.
+</p>
 
-```bolt
+<p align="center">
+  <img alt="version 1.2.0" src="https://img.shields.io/badge/version-1.2.0-111111?style=flat-square">
+  <img alt="Linux and macOS" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-111111?style=flat-square">
+  <img alt="needs Python 3.8+ and clang or gcc" src="https://img.shields.io/badge/needs-Python%203.8%2B%20%C2%B7%20clang%20or%20gcc-111111?style=flat-square">
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="docs/guide.md">Language guide</a> ·
+  <a href="docs/reference.md">Standard library</a> ·
+  <a href="docs/cli.md">CLI</a> ·
+  <a href="docs/performance.md">Performance</a> ·
+  <a href="examples">Examples</a>
+</p>
+
+```rust
 struct Point { x: f64, y: f64 }
 
 fn dist(p: Point) -> f64 {
@@ -25,72 +43,33 @@ fn main() {
 }
 ```
 
-## Install
+## Why Bolt
 
-Requirements: **Python 3.8+** and **clang** (recommended) or **gcc**, on Linux or macOS (use WSL on Windows).
-Bolt uses the newest clang it finds; `python3 -m pip install ziglang` provides a current one (clang 22) if
-your system's is old ([details](docs/cli.md#choosing-the-c-backend)).
+- **Fast.** Faster than the same program in Rust in 10 of 12 benchmarks, tied in the other 2, with identical
+  output. The compiler vectorizes loops LLVM can't, packs bool arrays into bits, and ships fast strings, hash maps
+  and sorting.
+- **Simple.** Type inference, structs, enums with `match`, f-strings, methods, modules. One file and one command
+  to run it.
+- **Every core with one keyword.** `par for` spreads a loop over all cores, turns `total += x` into a safe
+  parallel sum, and rejects data races at compile time.
+- **Safe when you want it.** `--safe` adds bounds and division checks, hoisted out of hot loops so they cost
+  almost nothing.
 
-```sh
-./install.sh                 # links `bolt` into ~/.local/bin
-bolt run examples/hello.bt
-```
+## Faster than Rust
 
-Or run it in place without installing: `./bin/bolt run examples/hello.bt`.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench-dark.svg">
+  <img alt="Bar chart of how much faster Bolt is than Rust. Single-threaded: mandelbrot 5.00x, matmul 2.97x, sieve 1.65x, strings 1.48x, hashmap 1.30x, fib 1.10x, sort 1.08x, nbody 0.98x (tie). Multi-threaded: mandelbrot_par 5.03x, matmul_par 2.16x, sort on all cores 2.06x, collatz_par 0.99x (tie)." src="assets/bench-light.svg" width="100%">
+</picture>
 
-## Quick tour
+Same algorithm in both languages, identical output, best of 10 interleaved runs on a 4-core x86-64 VM, Rust at its
+fastest settings (`opt-level=3`, `target-cpu=native`). Bolt wins mandelbrot and matmul because the compiler runs
+loop iterations side by side in SIMD lanes and interleaves loop nests, which LLVM doesn't do for Rust; the sieve
+because it stores `[bool]` arrays as bits. Hand-written SIMD or bitsets in Rust would close those gaps; the point is
+that plain Bolt code gets there by itself. The [performance guide](docs/performance.md) explains every result.
 
-```sh
-bolt run app.bt              # compile + run (cached, so re-runs start instantly)
-bolt run --safe app.bt       # with bounds checks: use while developing
-bolt test app.bt             # run the test_ functions in app.bt
-bolt build app.bt -o app     # standalone native binary
-bolt check app.bt            # type-check only
-bolt emit-c app.bt           # see the generated C
-```
-
-## What's in the language
-
-- **Types:** `i8`–`i64`, `u8`–`u64`, `f32`, `f64`, `bool`, `str`, arrays `[T]`, hash maps `{K: V}`, structs,
-  enums with values (`enum Shape { Circle(f64), Rect(f64, f64) }`)
-- **Pattern matching:** `match` on enums, numbers, ranges, chars and strings, with guards, checked for missing cases;
-  `if` and `match` also work as expressions
-- **f-strings:** `f"{name:<10} {price:>8.2} {mask:08b}"`, and `to_str` works on any value
-- **Static type checking** with inference (`let x = 5`) and clear, pointed error messages
-- **Control flow:** `if / else if / else`, `while`, `loop`, `for i in 0..n step k`, `for i, x in array`, `for k, v in map`, `par for`
-- **Functions** with method-call syntax (`xs.push(1)`, `p.dist()`, `s.trim().upper()`)
-- **Batteries:** strings (`split`, `join`, `find`, `substr`, `trim`, ...), math, file and stdin I/O, args,
-  random numbers, timing, O(n) parallel radix `sort`, fast hash maps, arena-allocated strings
-- **Modules** with `import "file"` and **C interop** with `extern fn`
-- **Multi-core in one keyword:** `par for i in 0..n { ... }` with automatic reductions and compile-time data-race checks
-- **Two build modes:** fastest by default, or `--safe` with bounds and division checks (hoisted out of loops, so nearly free)
-- **Built-in testing:** `bolt test` runs every `test_` function, each isolated in its own process
-- **Compile-time array lengths:** arrays made from literals that never change size get constant `len()`, fully
-  unrolled loops, inlined helpers and stack storage, automatically
-- **Packed bool arrays:** `[false; n]` is stored as bits when the compiler proves it's safe: 8x less memory
-- **Automatic loop optimizations:** loops with a data-dependent `while` run 16 iterations at once in SIMD lanes,
-  and matrix-style loop nests are unroll-and-jammed, both proven not to change the output
-
-## Documentation
-
-| | |
-|---|---|
-| [Language guide](docs/guide.md) | The full language, start to finish |
-| [Standard library reference](docs/reference.md) | Every built-in function |
-| [CLI reference](docs/cli.md) | `bolt run / build / check / emit-c` and flags |
-| [Performance & benchmarks](docs/performance.md) | Bolt vs Rust numbers, and why |
-| [examples/](examples) | Runnable programs: calculator (enums, match, tests), fizzbuzz, word count, game of life, guessing game, parallel primes, modules, C interop |
-
-## Is it faster than Rust?
-
-**Yes: Bolt wins 10 of the 12 comparisons below and ties the other two.** It is 5x faster at mandelbrot and 3x
-faster at matrix multiplication, because the compiler runs loop iterations side by side in SIMD lanes and
-interleaves loop nests, which LLVM doesn't do for Rust, with bit-identical output. It is 1.65x faster at the
-prime sieve and 1.08x to 1.48x faster at strings, hash maps, sorting and recursion. nbody and collatz tie.
-With `par for` it uses every core with one keyword.
-
-Same algorithms, identical output, best of 10 interleaved runs on a 4-core VM (`python3 bench/run.py`).
-Differences under about 5% are noise on this machine:
+<details>
+<summary><b>Full results table</b></summary>
 
 #### Single-threaded (Bolt vs Rust)
 
@@ -122,19 +101,108 @@ Differences under about 5% are noise on this machine:
 
 ³ Bolt runs 16 mandelbrot points at once in SIMD lanes, and unroll-and-jams matmul's loop nest so each value loaded from memory is used several times ([how](docs/performance.md#mandelbrot-from-a-tie-to-5x-faster)). LLVM does neither by itself, so Rust's identical plain loops don't get them. The output stays bit-identical. Hand-written SIMD or hand-blocked loops in Rust would close the gap. matmul's times vary more between runs on this VM: across three runs Bolt was 3.0x to 3.5x faster single-threaded and 1.95x to 2.3x faster with `par for`.
 
-The [performance guide](docs/performance.md) explains every result, including why nbody is a tie rather than a
-win (both languages hit the same hardware limit) and how the comparisons were kept fair.
+Reproduce with `python3 bench/run.py` (sources in `bench/bolt/` and `bench/rust/`).
+
+</details>
+
+## Install
+
+Requirements: **Python 3.8+** and **clang** (recommended) or **gcc**, on Linux or macOS (use WSL on Windows).
+Bolt uses the newest clang it finds; `python3 -m pip install ziglang` provides a current one (clang 22) if
+your system's is old ([details](docs/cli.md#choosing-the-c-backend)).
+
+```sh
+git clone https://github.com/DevMatyz/bolt-code.git
+cd bolt-code
+./install.sh                 # links `bolt` into ~/.local/bin
+bolt run examples/hello.bt
+```
+
+Or run it in place without installing: `./bin/bolt run examples/hello.bt`.
+
+## Quick tour
+
+```sh
+bolt run app.bt              # compile + run (cached, so re-runs start instantly)
+bolt run --safe app.bt       # with bounds checks: use while developing
+bolt test app.bt             # run the test_ functions in app.bt
+bolt build app.bt -o app     # standalone native binary
+bolt check app.bt            # type-check only
+bolt emit-c app.bt           # see the generated C
+```
+
+A little more of the language:
+
+```rust
+enum Shape {
+    Circle(f64),
+    Rect(f64, f64),
+}
+
+fn area(s: Shape) -> f64 {
+    return match s {
+        Circle(r) => 3.14159 * r * r
+        Rect(w, h) => w * h
+    }
+}
+
+fn main() {
+    for s in [Shape.Circle(1.0), Shape.Rect(2.0, 3.5)] {
+        println(f"{s:<16} area {area(s):.2}")    // Circle(1.0)      area 3.14
+    }
+
+    // every core, one keyword: `hits += 1` becomes a parallel sum
+    var hits = 0
+    par for i in 0..10_000_000 {
+        if i * i % 7 == 1 { hits += 1 }
+    }
+    println(f"{hits} hits")                        // 2857143 hits
+}
+```
+
+## What's in the language
+
+- **Types:** `i8`–`i64`, `u8`–`u64`, `f32`, `f64`, `bool`, `str`, arrays `[T]`, hash maps `{K: V}`, structs,
+  enums with values (`enum Shape { Circle(f64), Rect(f64, f64) }`)
+- **Pattern matching:** `match` on enums, numbers, ranges, chars and strings, with guards, checked for missing cases;
+  `if` and `match` also work as expressions
+- **f-strings:** `f"{name:<10} {price:>8.2} {mask:08b}"`, and `to_str` works on any value
+- **Static type checking** with inference (`let x = 5`) and clear, pointed error messages
+- **Control flow:** `if / else if / else`, `while`, `loop`, `for i in 0..n step k`, `for i, x in array`, `for k, v in map`, `par for`
+- **Functions** with method-call syntax (`xs.push(1)`, `p.dist()`, `s.trim().upper()`)
+- **Batteries:** strings (`split`, `join`, `find`, `substr`, `trim`, ...), math, file and stdin I/O, args,
+  random numbers, timing, O(n) parallel radix `sort`, fast hash maps, arena-allocated strings
+- **Modules** with `import "file"` and **C interop** with `extern fn`
+- **Multi-core in one keyword:** `par for i in 0..n { ... }` with automatic reductions and compile-time data-race checks
+- **Two build modes:** fastest by default, or `--safe` with bounds and division checks (hoisted out of loops, so nearly free)
+- **Built-in testing:** `bolt test` runs every `test_` function, each isolated in its own process
+- **Compile-time array lengths:** arrays made from literals that never change size get constant `len()`, fully
+  unrolled loops, inlined helpers and stack storage, automatically
+- **Packed bool arrays:** `[false; n]` is stored as bits when the compiler proves it's safe: 8x less memory
+- **Automatic loop optimizations:** loops with a data-dependent `while` run 16 iterations at once in SIMD lanes,
+  and matrix-style loop nests are unroll-and-jammed, both proven not to change the output
+
+## Documentation
+
+| Doc | What's in it |
+|---|---|
+| [Language guide](docs/guide.md) | The full language, start to finish |
+| [Standard library reference](docs/reference.md) | Every built-in function |
+| [CLI reference](docs/cli.md) | `bolt run / build / check / emit-c` and flags |
+| [Performance & benchmarks](docs/performance.md) | Bolt vs Rust numbers, and why |
+| [examples/](examples) | Runnable programs: calculator (enums, match, tests), fizzbuzz, word count, game of life, guessing game, parallel primes, modules, C interop |
 
 ## Project layout
 
 ```
 bin/bolt              the command-line tool
-compiler/boltc.py     lexer, parser, type checker, optimizer, C code generator (~4.6k lines of Python)
+compiler/boltc.py     the compiler: parser, type checker, optimizer, C generator (Python)
 compiler/runtime.h    the runtime (strings arena, thread pool, I/O) included in every program
 lib/                  standard library modules written in Bolt (import "strings")
 examples/             example programs
 tests/                regression tests: tests/run.sh
-bench/                Bolt vs Rust benchmarks: python3 bench/run.py
+bench/                Bolt vs Rust benchmarks: python3 bench/run.py (chart: bench/chart.py)
+assets/               logo and benchmark charts
 docs/                 documentation
 ```
 
