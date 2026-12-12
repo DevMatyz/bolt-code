@@ -1,4 +1,4 @@
-// A small web server: an HTML page with a visit counter and a JSON API.
+// A small web server: an HTML page with a visit counter and a JSON API. Every request gets its own thread.
 //   bolt run examples/http_server.bt            then open http://localhost:8080
 //   bolt run examples/http_server.bt -- 9000 5  (port 9000, stop after 5 requests)
 import "http"
@@ -11,6 +11,33 @@ fn page(visits: i64) -> str {
            f"<p>Try <a href=\"/api/hello?name=you\">/api/hello?name=you</a>.</p></body></html>"
 }
 
+// One request, on its own thread, so a slow client doesn't hold up the others. `visits` is shared by every
+// thread: the mutex makes each update whole.
+fn handle(conn: i64, visits: [i64], m: mutex) {
+    let req = http_read_request(conn)
+    let path = http_path(req)
+    if path == "/" {
+        lock(m)
+        visits[0] += 1
+        let n = visits[0]
+        unlock(m)
+        http_respond(conn, 200, "text/html; charset=utf-8", page(n))
+    } else if path == "/api/hello" {
+        var name = http_query_param(req, "name")
+        if len(name) == 0 { name = "world" }
+        var o = json_obj()
+        o = json_add_str(o, "message", "hello, " + name)
+        o = json_add_i64(o, "visits", visits[0])
+        o = json_add_str(o, "os", os_name())
+        http_respond(conn, 200, "application/json", json_end(o))
+    } else if path == "/api/echo" && http_method(req) == "POST" {
+        http_respond(conn, 200, "application/json", http_body(req))
+    } else {
+        http_respond(conn, 404, "text/plain", "not found: " + path)
+    }
+    tcp_close(conn)
+}
+
 fn main() {
     let a = args()
     let port = if len(a) > 1 { parse_i64(a[1]) } else { 8080 }
@@ -21,31 +48,17 @@ fn main() {
         exit(1)
     }
     println(f"listening on http://localhost:{port}")
-    var visits = 0
+    let visits = [0]
+    let m = mutex()
+    var running: [thread] = []
     var served = 0
     while max_requests < 0 || served < max_requests {
         let conn = tcp_accept(server)
         if conn < 0 { continue }
-        let req = http_read_request(conn)
-        let path = http_path(req)
-        if path == "/" {
-            visits += 1
-            http_respond(conn, 200, "text/html; charset=utf-8", page(visits))
-        } else if path == "/api/hello" {
-            var name = http_query_param(req, "name")
-            if len(name) == 0 { name = "world" }
-            var o = json_obj()
-            o = json_add_str(o, "message", "hello, " + name)
-            o = json_add_i64(o, "visits", visits)
-            o = json_add_str(o, "os", os_name())
-            http_respond(conn, 200, "application/json", json_end(o))
-        } else if path == "/api/echo" && http_method(req) == "POST" {
-            http_respond(conn, 200, "application/json", http_body(req))
-        } else {
-            http_respond(conn, 404, "text/plain", "not found: " + path)
-        }
-        tcp_close(conn)
+        let t = spawn handle(conn, visits, m)
+        if max_requests >= 0 { push(running, t) }   // to wait for them before stopping
         served += 1
     }
+    for t in running { join(t) }
     tcp_close(server)
 }

@@ -10,19 +10,20 @@ This guide covers the whole language. Every example in it compiles with the Bolt
 - [6. Operators](#6-operators)
 - [7. Control flow](#7-control-flow)
 - [8. Parallel loops (par for)](#8-parallel-loops-par-for)
-- [9. Functions](#9-functions)
-- [10. Structs](#10-structs)
-- [11. Enums and match](#11-enums-and-match)
-- [12. Arrays](#12-arrays)
-- [13. Maps](#13-maps)
-- [14. Strings](#14-strings)
-- [15. Input and output](#15-input-and-output)
-- [16. Modules (import)](#16-modules-import)
-- [17. Calling C (extern fn)](#17-calling-c-extern-fn)
-- [18. Errors, panics and safety](#18-errors-panics-and-safety)
-- [19. Testing (bolt test)](#19-testing-bolt-test)
-- [20. Memory model](#20-memory-model)
-- [21. Grammar summary](#21-grammar-summary)
+- [9. Threads and channels](#9-threads-and-channels)
+- [10. Functions](#10-functions)
+- [11. Structs](#11-structs)
+- [12. Enums and match](#12-enums-and-match)
+- [13. Arrays](#13-arrays)
+- [14. Maps](#14-maps)
+- [15. Strings](#15-strings)
+- [16. Input and output](#16-input-and-output)
+- [17. Modules (import)](#17-modules-import)
+- [18. Calling C (extern fn)](#18-calling-c-extern-fn)
+- [19. Errors, panics and safety](#19-errors-panics-and-safety)
+- [20. Testing (bolt test)](#20-testing-bolt-test)
+- [21. Garbage collection and memory](#21-garbage-collection-and-memory)
+- [22. Grammar summary](#22-grammar-summary)
 
 ---
 
@@ -89,7 +90,8 @@ Constants are inlined at every use, so they cost nothing at runtime.
 | `str` | immutable UTF-8 byte string |
 | `[T]` | growable array of `T` (e.g. `[i64]`, `[[f64]]`, `[Point]`) |
 | `{K: V}` | hash map (keys: integer types, `bool` or `str`) |
-| `Name` | a struct you declared |
+| `Name` | a struct or enum you declared |
+| `chan[T]`, `thread[T]`, `mutex` | a channel, a thread handle and a lock (see [threads](#9-threads-and-channels)) |
 
 Bolt never converts between numeric types silently. Use `as`:
 
@@ -103,8 +105,9 @@ let n = true as i64           // bool -> integer (1)
 ```
 
 **Value vs reference.** Numbers, bools, strings and structs are *values*: assigning or passing them copies them.
-Arrays and maps are *references*: assigning or passing them shares the same underlying data
-(use `copy(arr)` for an independent array).
+Arrays, maps, channels, threads and mutexes are *references*: assigning or passing them shares the same
+underlying data (use `copy(arr)` for an independent array). Memory that nothing refers to any more is freed by
+the [garbage collector](#21-garbage-collection-and-memory).
 
 ## 5. Literals
 
@@ -323,12 +326,80 @@ or mutating shared data inside a function you call, is your responsibility.
   Each `par for` still has a small fixed cost (a few microseconds), so parallelize loops that do real work.
 - Float reductions add numbers in a different order than a sequential loop, so the last digits can differ
   from run to run. Integer results are always exact.
-- `print` inside a `par for` works, but output from different iterations can interleave.
+- `println` inside a `par for` works; lines from different iterations come out in any order.
 - `rand()` uses a separate generator in each thread.
 - Set the environment variable `BOLT_THREADS=n` to choose the number of threads (default: all cores).
   `threads()` returns the number in use.
 
-## 9. Functions
+## 9. Threads and channels
+
+`par for` splits one loop across the cores. For work that runs *alongside* the rest of the program (serving
+several clients at once, a background job, a producer and a consumer), start a thread with `spawn`:
+
+```bolt
+fn count_primes(lo: i64, hi: i64) -> i64 { ... }
+
+fn main() {
+    let a = spawn count_primes(0, 5_000_000)        // runs on a new thread, starting now
+    let b = spawn count_primes(5_000_000, 10_000_000)
+    println(join(a) + join(b))                      // join waits for a thread and returns its result
+}
+```
+
+`spawn f(args)` evaluates the arguments, starts `f` on a new thread and gives back a handle of type
+`thread[T]`, where `T` is what `f` returns (just `thread` for a function that returns nothing). `join(t)`
+waits until the thread has finished and returns its result; joining again returns the same result.
+`is_done(t)` checks without waiting. When `main` returns, the program ends, even if threads are still running.
+
+**Channels** pass values between threads. A `chan[T]` is a queue that any number of threads can use at once:
+
+```bolt
+fn producer(out: chan[str]) {
+    for i in 0..100 { send(out, f"line {i}") }
+    close(out)                          // no more values: lets the receiver's loop end
+}
+
+fn main() {
+    let lines: chan[str] = channel(16)  // at most 16 queued; send waits while it's full
+    spawn producer(lines)
+    for line in lines {                 // receives until the channel is closed and empty
+        println(line)
+    }
+}
+```
+
+| | |
+|---|---|
+| `channel()` / `channel(n)` | a new channel without a limit / holding at most `n` values. The type comes from where it goes: `let c: chan[i64] = channel()`, a parameter, a struct field |
+| `send(c, v)` | queue `v`; waits while a channel with a limit is full. Sending on a closed channel panics |
+| `recv(c)` | the next value, waiting for one; after `close`, once the channel is empty, the zero value |
+| `for v in c { }` | receive until the channel is closed and empty |
+| `ready(c, ms)` | true when a value is waiting, so `recv` won't block; waits up to `ms` milliseconds (`-1`: no limit) |
+| `close(c)`, `len(c)` | no more sends / the number of values queued |
+
+**Mutexes.** Arrays, maps and channels passed to a thread are shared with it, not copied. When several threads
+change the same data, guard it with a mutex:
+
+```bolt
+fn deposit(balance: [i64], m: mutex, amount: i64) {
+    lock(m)
+    balance[0] += amount        // only one thread at a time runs this
+    unlock(m)
+}
+```
+
+`mutex()` makes one; `lock(m)` waits until no other thread holds it; `unlock(m)` releases it (from the thread
+that locked it). Prefer channels where they fit: a value sent through a channel belongs to the receiver.
+
+**Details:**
+- Output from `println` is one line at a time, even when threads print at once.
+- Each thread has its own random number generator.
+- Calls that wait (network, files, `sleep_ms`, `recv`, `join`, `lock`) don't hold up the garbage collector.
+- A thread that panics ends the whole program, like a panic anywhere else.
+- `par for` works inside threads. If two threads run one at the same moment, the second runs on its own thread
+  instead of sharing the cores.
+
+## 10. Functions
 
 ```bolt
 fn add(a: i64, b: i64) -> i64 {
@@ -363,7 +434,7 @@ let u = name.trim().upper() // same as upper(trim(name))
 
 There are no overloads, generics or closures. Every function has exactly one signature.
 
-## 10. Structs
+## 11. Structs
 
 ```bolt
 struct Point { x: f64, y: f64 }
@@ -391,7 +462,7 @@ fn main() {
 
 Inside an `if`/`while`/`for` header, put a struct literal in parentheses: `if (Point { x: 1.0, y: 2.0 }).x > 0.0 { }`. This is the same rule Rust has.
 
-## 11. Enums and match
+## 12. Enums and match
 
 An `enum` is a type whose value is one of several *variants*. A variant can hold values:
 
@@ -467,7 +538,7 @@ enum Json { Num(f64), Str(str), List([Json]) }
 let doc = Json.List([Json.Num(1.0), Json.Str("two")])
 ```
 
-## 12. Arrays
+## 13. Arrays
 
 ```bolt
 var xs = [1, 2, 3]            // [i64]
@@ -540,7 +611,7 @@ An array that is printed, pushed to, copied, sorted, or written inside a `par fo
 (Threads writing neighbouring bits of the same word would race.) Packing makes big flag arrays 8 times
 smaller, so far more of them fit in the CPU cache: the sieve benchmark runs 1.6x to 2.2x faster than Rust's because of it.
 
-## 13. Maps
+## 14. Maps
 
 ```bolt
 var ages: {str: i64} = {}
@@ -568,7 +639,7 @@ Keys may be any integer type, `bool` or `str`. Iteration order is unspecified.
 Maps are open-addressing hash tables that check 8 slots at a time, and they are fast. See
 [performance.md](performance.md#hash-maps-faster-than-c-and-rust).
 
-## 14. Strings
+## 15. Strings
 
 `str` is an immutable sequence of bytes (UTF-8 by convention). Strings are cheap to copy and to slice:
 `substr` and `trim` do not copy.
@@ -615,7 +686,7 @@ After a `:` you can give a format:
 Formats combine: `{price:>10.2}` is right-aligned in 10 columns with 2 decimals. `to_str(x)` turns *any* value into
 the text `println` would print for it, including arrays, maps, structs and enums.
 
-## 15. Input and output
+## 16. Input and output
 
 ```bolt
 print("no newline ", 42, " ", 3.5, " ", true)
@@ -636,7 +707,7 @@ Floats print in the shortest form that reads back exactly (`0.1`, `2.0`, `1e+21`
 For environment variables, shell commands, TCP sockets, JSON and HTTP, see the
 [standard library reference](reference.md#system) and [Building real programs](apps.md).
 
-## 16. Modules (import)
+## 17. Modules (import)
 
 ```bolt
 // geometry.bt
@@ -653,7 +724,7 @@ An import brings every declaration of the imported file into one shared global n
 Each file is included once, even if several files import it. If the file isn't found next to the
 importing file, Bolt also looks in the `lib/` folder of the Bolt installation.
 
-## 17. Calling C (extern fn)
+## 18. Calling C (extern fn)
 
 You can call any C function by declaring its signature:
 
@@ -668,7 +739,7 @@ Map C types to Bolt types: `int`→`i32`, `long`/`int64_t`→`i64`, `double`→`
 `unsigned char`→`u8`, and so on. For other libraries, pass `-l<name>` to `bolt build` or `bolt run`.
 Passing pointers is not supported. Extern functions are for numeric and simple C APIs.
 
-## 18. Errors, panics and safety
+## 19. Errors, panics and safety
 
 **Compile errors** point to the exact line and column:
 
@@ -706,7 +777,7 @@ Bolt checks the first and last index once before the loop. If both are in bounds
 loop. If not, it runs the fully checked loop, so the panic still happens at exactly the same iteration, after the
 same output.
 
-## 19. Testing (bolt test)
+## 20. Testing (bolt test)
 
 Write functions whose names start with `test_` and check things with `assert`. `bolt test` runs each of them:
 
@@ -734,20 +805,36 @@ test test_add ... ok (0.3 ms)
 - The exit code is 0 only if every test passed, which suits CI.
 - Tests can live in the same file as `main` (which `bolt test` ignores) or in a separate file that `import`s the code.
 
-## 20. Memory model
+## 21. Garbage collection and memory
 
-Bolt has no garbage collector and no runtime. Arrays, maps and strings built at runtime live on the heap
-(except small [fixed-length arrays](#fixed-length-arrays-automatic), which the compiler puts on the stack):
+Bolt has a garbage collector. Arrays, maps, strings, channels and thread records live on the heap (except small
+[fixed-length arrays](#fixed-length-arrays-automatic), which the compiler puts on the stack), and memory that the
+program can no longer reach is reclaimed automatically. Long-running programs such as servers and bots keep a
+steady footprint without any effort.
 
-- Memory is released when the program exits. For command-line tools, batch jobs, solvers and simulations,
-  you usually never need to think about it.
-- For long-running programs, release big arrays and maps you no longer need with `free(x)`.
-- Strings live in a fast per-thread arena and are never freed individually. Building strings is cheap:
-  creating one is a pointer bump, appending to the string you built most recently (`s += x`) extends it in
-  place, and joining two strings that sit next to each other in memory copies nothing. Programs that create
-  huge numbers of strings over a long time keep that memory until they exit.
+- **When it runs.** Only when the program allocates: after it has allocated as much again as was in use after
+  the previous collection, and at least 32 MB. Programs that allocate little never pause at all.
+- **How it works.** Mark and sweep. All threads stop briefly; the collector looks for pointers in every
+  thread's stack and follows them through arrays, maps and structs, then frees the rest. Blocks that can't
+  contain pointers (strings, arrays of numbers) are never scanned, so even huge numeric arrays cost almost
+  nothing. Nothing is ever moved.
+- **Pauses.** A collection takes about 1 ms for every 1–2 MB of live arrays and maps that hold pointers, plus
+  the time to free garbage. Numeric data adds almost nothing.
+- **Strings** are allocated in 1 MB chunks per thread, which is why building them is so cheap. A chunk is
+  freed when none of its strings is reachable any more, so a few long-lived strings can keep a chunk alive.
+- **`free(x)`** still releases a big array or map immediately, if you know it's no longer used.
+- **Threads.** A thread stops for a collection the next time it allocates, or at once if it is waiting (I/O,
+  `sleep_ms`, `recv`, `join`, `lock`). A thread busy with a long calculation that never allocates delays the
+  collection until it allocates; memory can grow meanwhile. No collection runs while a `par for` loop is running.
+- **Settings.** `BOLT_GC=off` turns collection off (memory is then released at exit, like Bolt before 1.6).
+  `BOLT_GC_LOG=1` prints a line to stderr for each collection. `gc()` collects now; `heap_size()` returns the
+  bytes currently allocated, garbage not yet collected included.
 
-## 21. Grammar summary
+The collector is *conservative*: anything on a stack that looks like a pointer into a block keeps that block
+alive, so now and then a little garbage survives a collection longer than needed. It can't free memory that is
+still in use.
+
+## 22. Grammar summary
 
 ```
 program    := decl*
@@ -758,7 +845,7 @@ decl       := 'fn' NAME '(' params? ')' ('->' type)? block
             | 'extern' 'fn' NAME '(' params? ')' ('->' type)?
             | 'import' STRING
 params     := 'var'? NAME ':' type (',' 'var'? NAME ':' type)*
-type       := NAME | '[' type ']' | '{' type ':' type '}'
+type       := NAME | '[' type ']' | '{' type ':' type '}' | 'chan' '[' type ']' | 'thread' ('[' type ']')?
 block      := '{' stmt* '}'
 stmt       := ('let' | 'var') NAME (':' type)? ('=' expr)?
             | 'if' expr block ('else' (if-stmt | block))?
@@ -779,8 +866,9 @@ primary    := INT | FLOAT | CHAR | STRING | 'f' STRING | 'true' | 'false' | NAME
 value      := '{' stmt* expr '}'
 pattern    := pat ('|' pat)*
 pat        := '_' | NAME | literal | literal ('..' | '..=') literal | (NAME '.')? NAME ('(' pattern (',' pattern)* ')')?
+unary      := ('-' | '!' | '~')* 'spawn'? postfix
 postfix    := primary ( '(' args ')' | '[' expr ']' | '.' NAME | '.' NAME '(' args ')' | 'as' type )*
 ```
 
-Keywords: `fn let var const struct if else while for in loop par return break continue true false as extern import`.
+Keywords: `fn let var const struct enum match if else while for in loop par spawn return break continue true false as extern import`.
 `step` is only special inside a `for` range.

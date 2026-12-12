@@ -88,7 +88,9 @@ can drop its bounds checks.
 
 1. **Native code, whole-program optimization.** Bolt compiles to C, and `clang -O3 -march=native` compiles that.
    The whole program, imports and runtime included, is one translation unit, so the optimizer sees and can
-   inline everything. There is no VM, JIT warm-up or garbage collector.
+   inline everything. There is no VM or JIT warm-up. The garbage collector
+   (Bolt 1.6) only runs after 32 MB of new allocation and never during a `par for`; the benchmarks below that
+   allocate little never trigger it, and on the strings benchmark it costs about 2%.
 2. **`par for` and a persistent thread pool.** Workers start once and spin briefly before sleeping, so starting a
    `par for` costs microseconds. Iterations are claimed in chunks from an atomic counter, so uneven work balances
    automatically. Reductions are per-thread and padded to separate cache lines, so threads don't contend for them.

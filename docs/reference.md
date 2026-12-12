@@ -59,7 +59,7 @@ loop {
 | `clear(a: [T])` | — | Set the length to 0 and keep the memory. |
 | `reverse(a: [T])` | — | Reverse in place. |
 | `sort(a: [T])` | — | Sort ascending in place. `T` must be a number type or `str`. Numbers use an O(n) radix sort (stable) that runs on all cores for arrays of 262,144+ elements. Strings use quicksort. |
-| `free(a: [T])` | — | Release the array's memory immediately. |
+| `free(a: [T])` | — | Release the array's memory now instead of at the next collection. |
 
 ## Maps
 
@@ -72,7 +72,7 @@ loop {
 | `remove(m: {K: V}, k: K)` | `bool` | Delete `k`. Returns whether it was present. |
 | `keys(m: {K: V})` | `[K]` | All keys (unspecified order). |
 | `values(m: {K: V})` | `[V]` | All values (same order as `keys`). |
-| `free(m: {K: V})` | — | Release the map's memory immediately. |
+| `free(m: {K: V})` | — | Release the map's memory now instead of at the next collection. |
 
 ## Strings
 
@@ -148,11 +148,51 @@ work()
 println("took ", (clock_ns() - t0) as f64 / 1e6, " ms")
 ```
 
+## Threads
+
+`spawn f(args)` starts a function on a new thread and returns a `thread[T]` handle (`T` is `f`'s return type).
+See the [guide, section 9](guide.md#9-threads-and-channels).
+
+| Function | Returns | Description |
+|---|---|---|
+| `join(t: thread[T])` | `T` | Wait for the thread to finish and return its result. Can be called again. |
+| `is_done(t)` | `bool` | Whether the thread has finished, without waiting. |
+| `channel()` / `channel(n: i64)` | `chan[T]` | A new channel, unlimited or holding at most `n` values. `T` comes from the expected type: `let c: chan[str] = channel()`. |
+| `send(c: chan[T], v: T)` | — | Queue a value; waits while a limited channel is full. Panics on a closed channel. |
+| `recv(c)` | `T` | The next value, waiting for one. After `close`, once empty: the zero value (`0`, `""`, an empty array...). |
+| `ready(c, ms: i64)` | `bool` | True when a value is waiting. Waits up to `ms` milliseconds (`-1`: as long as needed); false if none came or the channel is closed and empty. |
+| `close(c)` | — | No more values will be sent; receivers finish what is queued. |
+| `len(c)` | `i64` | Values queued right now. |
+| `mutex()` | `mutex` | A new lock. |
+| `lock(m)` / `unlock(m)` | — | Take the lock, waiting while another thread holds it / release it. |
+
+`for v in c { ... }` receives from a channel until it is closed and empty.
+
+```bolt
+fn fetch(url: str, out: chan[str]) { send(out, http_get(url)) }
+
+let pages: chan[str] = channel()
+for u in urls { spawn fetch(u, pages) }          // all downloads at once
+for i in 0..len(urls) { println(len(recv(pages))) }
+```
+
+## Memory
+
+Memory is managed by a garbage collector (see the [guide](guide.md#21-garbage-collection-and-memory)).
+
+| Function | Returns | Description |
+|---|---|---|
+| `gc()` | — | Run a collection now (it normally runs by itself). |
+| `heap_size()` | `i64` | Bytes in use on the heap, garbage not yet collected included. |
+| `free(x)` | — | Release an array or map right away. Optional: unreachable data is collected anyway. |
+
+Environment variables: `BOLT_GC=off` disables collection, `BOLT_GC_LOG=1` reports each collection on stderr.
+
 ## Program control
 
 | Function | Description |
 |---|---|
-| `assert(cond: bool)` / `assert(cond, msg: str)` | Panic if `cond` is false. Always checked, in every build mode. `bolt test` runs functions named `test_...` that use it ([guide](guide.md#19-testing-bolt-test)). |
+| `assert(cond: bool)` / `assert(cond, msg: str)` | Panic if `cond` is false. Always checked, in every build mode. `bolt test` runs functions named `test_...` that use it ([guide](guide.md#20-testing-bolt-test)). |
 | `panic(msg: str)` | Print `panic (line N): msg` to stderr and exit with status 101. |
 | `exit(code: i64)` | Flush output and exit immediately. |
 
@@ -232,8 +272,8 @@ loop {
 ```
 
 A WebSocket server is a `tcp_accept` loop that calls `http_read_request` and `ws_accept`
-([example](../tests/net/ws_echo_server.bt)). It serves one connection at a time, like the rest of Bolt's
-networking.
+([example](../tests/net/ws_echo_server.bt)). To serve several clients at once, handle each connection on its
+own thread with `spawn`.
 
 ## Library modules
 

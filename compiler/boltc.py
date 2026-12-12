@@ -9,7 +9,7 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 
 # =============================================================================
@@ -44,7 +44,7 @@ def err(node, msg):
 KEYWORDS = {
     "fn", "let", "var", "const", "struct", "if", "else", "while", "for", "in", "loop",
     "return", "break", "continue", "true", "false", "as", "extern", "import", "par",
-    "enum", "match",
+    "enum", "match", "spawn",
 }
 SYMBOLS = sorted("""..= <<= >>= -> => == != <= >= && || << >> += -= *= /= %= &= |= ^= ..
 + - * / % = < > ! & | ^ ~ ( ) { } [ ] , : ; .""".split(), key=len, reverse=True)
@@ -276,6 +276,10 @@ def tstr(t):
     if isinstance(t, tuple):
         if t[0] == "arr":
             return f"[{tstr(t[1])}]"
+        if t[0] == "chan":
+            return f"chan[{tstr(t[1])}]"
+        if t[0] == "thread":
+            return "thread" if t[1] == "void" else f"thread[{tstr(t[1])}]"
         return f"{{{tstr(t[1])}: {tstr(t[2])}}}"
     return {"ilit": "integer", "flit": "float", "earr": "empty array", "emap": "empty map"}.get(t, t)
 
@@ -360,6 +364,15 @@ class Parser:
             return ("map", k, v)
         if t.kind == "id":
             self.next()
+            if t.value in ("chan", "thread"):
+                if self.at_sym("[") and not self.cur.nl:
+                    self.next()
+                    inner = self.parse_type()
+                    self.expect_sym("]")
+                    return (t.value, inner)
+                if t.value == "thread":
+                    return ("thread", "void")
+                self.fail("a channel type names what it carries: chan[i64], chan[str], ...")
             return t.value
         self.fail(f"expected a type but found {self.describe(t)}")
 
@@ -712,6 +725,12 @@ class Parser:
 
     def parse_unary(self):
         t = self.cur
+        if self.at_kw("spawn"):
+            self.next()
+            call = self.parse_postfix()
+            if call.kind != "call" or getattr(call, "method", False):
+                self.fail("spawn starts a function call on a new thread: spawn worker(x)", t)
+            return N("spawn", t, call=call)
         if t.kind == "sym" and t.value in ("-", "!", "~"):
             self.next()
             return N("un", t, op=t.value, e=self.parse_unary())
@@ -911,7 +930,7 @@ NARROW = {"i8", "i16", "u8", "u16"}  # C promotes these to int: re-truncate afte
 PRIM_C = {
     "i8": "int8_t", "i16": "int16_t", "i32": "int32_t", "i64": "int64_t",
     "u8": "uint8_t", "u16": "uint16_t", "u32": "uint32_t", "u64": "uint64_t",
-    "f32": "float", "f64": "double", "bool": "bool", "str": "bt_str", "void": "void",
+    "f32": "float", "f64": "double", "bool": "bool", "str": "bt_str", "void": "void", "mutex": "bt_mtx",
 }
 INT_RANGE = {
     "i8": (-2**7, 2**7 - 1), "i16": (-2**15, 2**15 - 1), "i32": (-2**31, 2**31 - 1), "i64": (-2**63, 2**63 - 1),
@@ -989,6 +1008,14 @@ def is_map(t):
     return isinstance(t, tuple) and t[0] == "map"
 
 
+def is_chan(t):
+    return isinstance(t, tuple) and t[0] == "chan"
+
+
+def is_thread(t):
+    return isinstance(t, tuple) and t[0] == "thread"
+
+
 def c_str_lit(s):
     b = s.encode("utf-8")
     out = []
@@ -1030,6 +1057,7 @@ class Gen:
         self.struct_nodes, self.protos = {}, []
         self.need_args = self.need_split = self.need_join = False
         self.par_fns, self.par_ok = [], False
+        self.spawn_fns = []      # record type and entry function of each `spawn` site
         self.unchecked = set()   # ids of index nodes proven in-bounds (safe-mode check hoisting)
         self.let_klen, self.param_klen, self.inline_fns = {}, {}, set()
         self.pack_lets, self.pack_params = set(), set()
@@ -1052,8 +1080,8 @@ class Gen:
 
     def mangle(self, t):
         if isinstance(t, tuple):
-            if t[0] == "arr":
-                return "arr_" + self.mangle(t[1])
+            if t[0] in ("arr", "chan", "thread"):
+                return t[0] + "_" + self.mangle(t[1])
             return "map_" + self.mangle(t[1]) + "__" + self.mangle(t[2])
         return t
 
@@ -1064,6 +1092,12 @@ class Gen:
                 self.resolve_type(t[1], node)
                 if t[1] == "void":
                     err(node, "array of void is not allowed")
+            elif t[0] == "chan":
+                self.resolve_type(t[1], node)
+                if t[1] == "void":
+                    err(node, "a channel must carry values: chan[i64], chan[str], ...")
+            elif t[0] == "thread":
+                self.resolve_type(t[1], node)
             else:
                 self.resolve_type(t[1], node)
                 self.resolve_type(t[2], node)
@@ -1098,6 +1132,17 @@ class Gen:
         else:
             for _, ft in self.structs[t]:
                 self.need_print(ft)
+
+    def has_ptr(self, t):
+        """Can a value of this type hold a pointer to a collected block? Blocks of values that can't are never
+        scanned by the garbage collector."""
+        if t in NUMS or t in ("bool", "ilit", "flit", "void"):
+            return False
+        if t in self.structs:
+            return any(self.has_ptr(ft) for _, ft in self.structs[t])
+        if t in self.enums:
+            return any(self.has_ptr(ft) for _, types in self.enums[t] for ft in types)
+        return True
 
     @staticmethod
     def concrete(t):
@@ -3291,6 +3336,23 @@ class Gen:
             self.emit("}")
             self.ind -= 1
             self.emit("}")
+        elif is_chan(it):
+            if s.b is not None:
+                err(s, "a channel gives one value at a time: for v in ch")
+            ch = self.tmp("ch")
+            self.emit("{")
+            self.ind += 1
+            self.emit(f"{self.ctype(it)} {ch} = {ic};")
+            self.emit("for (;;) {")
+            ev = self.declare(s, s.a, it[1], False)
+
+            def pre():
+                self.emit(f"{self.ctype(it[1])} {ev.c};")
+                self.emit(f"if (!bt_chan_recv({ch}, &{ev.c}, {s.line})) break;")
+            self.loop_body(s.body, pre)
+            self.emit("}")
+            self.ind -= 1
+            self.emit("}")
         elif is_map(it):
             m, i = self.tmp("m"), self.tmp("i")
             self.emit("{")
@@ -3449,6 +3511,12 @@ class Gen:
         err(n, f"struct {bt} has no field '{n.name}'")
 
     def zero_value(self, t):
+        if is_chan(t):
+            return f"((bt_{self.mangle(t)})bt_chan_new(sizeof({self.ctype(t[1])}), 0, {int(not self.has_ptr(t[1]))}))"
+        if is_thread(t):
+            return f"((bt_{self.mangle(t)})NULL)"
+        if t == "mutex":
+            return "bt_mtx_new()"
         if is_arr(t):
             return f"bt_{self.mangle(t)}_new(0)"
         if is_map(t):
@@ -3859,6 +3927,8 @@ class Gen:
         k = n.kind
         if k == "raw":          # C code produced by a loop optimization
             return n.code, n.ty
+        if k == "spawn":
+            return self.spawn_expr(n)
         if k == "int":
             return self.int_lit(n, n.value, exp)
         if k == "char":
@@ -4160,12 +4230,96 @@ class Gen:
             err(n, f"no method or function '{name}' for {tstr(t)}")
         err(n, f"unknown function '{name}'")
 
+    def spawn_expr(self, n):
+        """spawn f(a, b): a record holding the arguments and the result, filled in here and handed to a new
+        thread that calls f. The thread handle is a pointer to the record."""
+        c = n.call
+        name = c.name
+        if name not in self.funcs or self.lookup(name) is not None:
+            err(n, f"spawn runs one of your own functions on a new thread, and '{name}' isn't one")
+        params, ret, d = self.funcs[name]
+        if len(c.args) != len(params):
+            err(c, f"'{name}' takes {len(params)} argument(s) but {len(c.args)} were given")
+        cs = [self.coerce(a, pt, f"argument '{pn}' of {name}") for a, (pn, pt, _) in zip(c.args, params)]
+        S = f"bt_spawn{len(self.spawn_fns)}"
+        fields = " ".join(f"{self.ctype(pt)} a{i};" for i, (_, pt, _) in enumerate(params))
+        if ret != "void":
+            fields += f" {self.ctype(ret)} ret;"
+        call = f"f_{name}({', '.join(f's->a{i}' for i in range(len(params)))})"
+        body = f"s->ret = {call};" if ret != "void" else f"{call};"
+        self.spawn_fns.append(f"typedef struct {{ bt_thread_s h; {fields} }} {S};\n"
+                              f"static void {S}_run(bt_thread_s *h) {{ {S} *s = ({S} *)h; {body} }}")
+        tt = ("thread", ret)
+        self.register(tt)
+        v = self.tmp("sp")
+        sets = " ".join(f"{v}->a{i} = {cc};" for i, cc in enumerate(cs))
+        if ret != "void":
+            sets += f" {v}->h.ret = &{v}->ret;"
+        return (f"({{ {S} *{v} = bt_gc_zalloc(sizeof *{v}, 0); {sets} bt_thread_start(&{v}->h, {S}_run, {n.line}); "
+                f"(bt_{self.mangle(tt)})&{v}->h; }})"), tt
+
+    def thread_builtin(self, n, name, args, exp):
+        """Threads, channels, mutexes and the garbage collector (see docs/reference.md#threads)."""
+        L = n.line
+        if name == "join" and len(args) == 1:
+            c, t = self.expr(args[0])
+            if not is_thread(t):
+                err(n, f"join() waits for a thread, found {tstr(t)} (to join strings: join(parts, sep))")
+            if t[1] == "void":
+                return f"bt_thread_join({c}, {L})", "void"
+            tv = self.tmp("t")
+            return (f"({{ bt_thread_s *{tv} = {c}; bt_thread_join({tv}, {L}); *({self.ctype(t[1])} *){tv}->ret; }})",
+                    t[1])
+        if name == "is_done":
+            self.argc(n, args, 1)
+            c, t = self.expr(args[0])
+            if not is_thread(t):
+                err(n, f"is_done() needs a thread, found {tstr(t)}")
+            return f"bt_thread_done({c})", "bool"
+        if name == "channel":
+            if len(args) > 1:
+                err(n, "channel() takes an optional capacity: channel() or channel(100)")
+            if not is_chan(exp):
+                err(n, "channel() needs to know what the channel carries: let c: chan[i64] = channel()")
+            cap = self.coerce(args[0], "i64", "channel capacity") if args else "0"
+            return (f"((bt_{self.mangle(exp)})bt_chan_new(sizeof({self.ctype(exp[1])}), {cap}, "
+                    f"{int(not self.has_ptr(exp[1]))}))"), exp
+        if name in ("send", "recv", "close", "ready"):
+            self.argc(n, args, {"send": 2, "recv": 1, "close": 1, "ready": 2}[name])
+            c, t = self.expr(args[0])
+            if not is_chan(t):
+                err(n, f"{name}() needs a channel, found {tstr(t)}")
+            m = self.mangle(t)
+            if name == "send":
+                return f"bt_{m}_send({c}, {self.coerce(args[1], t[1], 'sent value')}, {L})", "void"
+            if name == "recv":
+                return f"bt_{m}_recv({c}, {L})", t[1]
+            if name == "close":
+                return f"bt_chan_close({c}, {L})", "void"
+            return f"bt_chan_ready({c}, {self.coerce(args[1], 'i64', 'ready timeout')}, {L})", "bool"
+        if name == "mutex":
+            self.argc(n, args, 0)
+            return "bt_mtx_new()", "mutex"
+        if name in ("lock", "unlock"):
+            self.argc(n, args, 1)
+            return f"bt_mtx_{name}({self.coerce(args[0], 'mutex', name)}, {L})", "void"
+        if name == "gc":
+            self.argc(n, args, 0)
+            return "bt_gc_collect(1)", "void"
+        if name == "heap_size":
+            self.argc(n, args, 0)
+            return "bt_gc_heap_size()", "i64"
+        return None
+
     def argc(self, n, args, k):
         if len(args) != k:
             err(n, f"'{n.name}' takes {k} argument(s) but {len(args)} were given")
 
     def builtin(self, n, name, args, exp):
         L = n.line
+        r = self.thread_builtin(n, name, args, exp)
+        if r is not None:
+            return r
         if name in ("print", "println"):
             parts = []
             for a in args:
@@ -4173,7 +4327,7 @@ class Gen:
                 parts.append(self.print_call(a, c, self.concrete(t)))
             if name == "println":
                 parts.append("bt_putc('\\n')")
-            return f"({', '.join(parts + ['(void)0'])})", "void"
+            return f"(bt_out_lock(), {', '.join(parts + ['bt_out_unlock()', '(void)0'])})", "void"
         if name == "eprintln":
             parts = []
             for a in args:
@@ -4190,7 +4344,9 @@ class Gen:
                 return f"({c})->len", "i64"
             if t == "str":
                 return f"({c}).len", "i64"
-            err(n, f"len() needs an array, map or str, found {tstr(t)}")
+            if is_chan(t):
+                return f"bt_chan_len({c})", "i64"
+            err(n, f"len() needs an array, map, str or channel, found {tstr(t)}")
         if name in ("push", "pop", "clear", "free", "reverse", "sort", "remove") and args:
             self.check_shared_mutation(args[0], f"{name}()")
         if name == "push":
@@ -4447,9 +4603,14 @@ class Gen:
             out.append(f"typedef struct bt_S_{name} bt_S_{name};")
         for t in self.gen_types:
             m = self.mangle(t)
-            out.append(f"typedef struct bt_{m}_s *bt_{m};")
+            if is_chan(t) or is_thread(t):
+                out.append(f"typedef struct bt_{t[0]}_s *bt_{m};")
+            else:
+                out.append(f"typedef struct bt_{m}_s *bt_{m};")
         for t in self.gen_types:
             m = self.mangle(t)
+            if is_chan(t) or is_thread(t):
+                continue
             if is_arr(t):
                 out.append(f"struct bt_{m}_s {{ {self.ctype(t[1])} *data; int64_t len, cap; }};")
             else:
@@ -4517,6 +4678,14 @@ class Gen:
     }
     return (bt_str){p, n};
 }""")
+        for t in self.gen_types:
+            if is_chan(t):
+                m, et = self.mangle(t), self.ctype(t[1])
+                out.append(f"""static inline void bt_{m}_send(bt_{m} c, {et} v, int line) {{ bt_chan_send(c, &v, line); }}
+static inline {et} bt_{m}_recv(bt_{m} c, int line) {{
+    {et} v; if (bt_chan_recv(c, &v, line)) return v;
+    return {self.zero_value(t[1])};
+}}""")
         for t in self.sort_types:
             out.append(self.sort_helper(t))
         for t in self.print_types:
@@ -4527,6 +4696,7 @@ class Gen:
             out.append(f"extern {self.ctype(ret)} {name}({ps});")
         out.extend(self.protos)
         out.extend(self.par_fns)
+        out.extend(self.spawn_fns)
         out.append("")
         out.extend(fn_code)
         if self.test:
@@ -4534,7 +4704,8 @@ class Gen:
             return "\n".join(out) + "\n"
         mr = self.funcs["main"][1]
         call = "return (int)f_main();" if mr != "void" else "f_main(); return 0;"
-        out.append(f"int main(int argc, char **argv) {{ bt_argc = argc; bt_argv = argv; {call} }}")
+        out.append(f"int main(int argc, char **argv) {{ bt_gc_init(__builtin_frame_address(0)); bt_argc = argc; "
+                   f"bt_argv = argv; {call} }}")
         return "\n".join(out) + "\n"
 
     def test_main(self):
@@ -4611,6 +4782,7 @@ static int bt_run_test(int idx, const char *name, void (*fn)(void)) {{
 }}
 #endif
 int main(int argc, char **argv) {{
+    bt_gc_init(__builtin_frame_address(0));
     bt_argc = argc; bt_argv = argv;
     static const char *names[] = {{ {names} }};
     static void (*fns[])(void) = {{ {fns} }};
@@ -4633,9 +4805,9 @@ int main(int argc, char **argv) {{
         return """
 static bt_arr_bool bt_bits_new(int64_t n, bool v) {
     if (n < 0) bt_panic_at("array length is negative", 0);
-    bt_arr_bool a = bt_alloc(sizeof *a); a->len = a->cap = n;
+    bt_arr_bool a = bt_gc_alloc(sizeof *a, 0); a->data = NULL; a->len = a->cap = n;
     size_t w = ((size_t)n + 63) >> 6;
-    uint64_t *d = bt_zalloc(w ? w : 1, sizeof(uint64_t));
+    uint64_t *d = bt_gc_zalloc((w ? w : 1) * sizeof(uint64_t), 1);
     if (v) memset(d, 0xff, w * sizeof(uint64_t));
     a->data = (bool *)d; return a;
 }
@@ -4653,11 +4825,12 @@ static inline void bt_bits_set_at(bt_arr_bool a, int64_t i, bool v, int line) { 
         m, ct = self.mangle(t), self.ctype(t)
         if is_arr(t):
             et = self.ctype(t[1])
+            atomic = int(not self.has_ptr(t[1]))
             bits = self.bits_helpers() if t == ("arr", "bool") else ""
             return f"""static {ct} bt_{m}_new(int64_t n) {{
     if (n < 0) bt_panic_at("array length is negative", 0);
-    {ct} a = bt_alloc(sizeof *a); a->len = n; a->cap = n > 4 ? n : 4;
-    a->data = bt_zalloc((size_t)a->cap, sizeof({et})); return a;
+    {ct} a = bt_gc_alloc(sizeof *a, 0); a->data = NULL; a->len = n; a->cap = n > 4 ? n : 4;
+    a->data = bt_gc_zalloc((size_t)a->cap * sizeof({et}), {atomic}); return a;
 }}
 static {ct} bt_{m}_from(int64_t n, const {et} *src) {{
     {ct} a = bt_{m}_new(n); memcpy(a->data, src, (size_t)n * sizeof({et})); return a;
@@ -4665,8 +4838,7 @@ static {ct} bt_{m}_from(int64_t n, const {et} *src) {{
 static {ct} bt_{m}_copy({ct} s) {{ return bt_{m}_from(s->len, s->data); }}
 __attribute__((noinline)) static void bt_{m}_grow({ct} a) {{
     a->cap = a->cap ? a->cap * 2 : 4;
-    a->data = realloc(a->data, (size_t)a->cap * sizeof({et}));
-    if (!a->data) {{ fprintf(stderr, "out of memory\\n"); exit(102); }}
+    a->data = bt_gc_realloc(a->data, (size_t)a->cap * sizeof({et}));
 }}
 static inline void bt_{m}_push({ct} a, {et} x) {{
     if (__builtin_expect(a->len == a->cap, 0)) bt_{m}_grow(a);
@@ -4684,7 +4856,7 @@ static inline {et} *bt_{m}_at({ct} a, int64_t i, int line) {{ return &a->data[bt
 static void bt_{m}_reverse({ct} a) {{
     for (int64_t i = 0, j = a->len - 1; i < j; i++, j--) {{ {et} t = a->data[i]; a->data[i] = a->data[j]; a->data[j] = t; }}
 }}
-static void bt_{m}_free({ct} a) {{ if (a) {{ free(a->data); free(a); }} }}"""
+static void bt_{m}_free({ct} a) {{ if (a) {{ bt_gc_free(a->data); bt_gc_free(a); }} }}"""
         k, v = self.ctype(t[1]), self.ctype(t[2])
         sk = t[1] == "str"   # string keys: keep each key's hash (cheap rehash, fast mismatch rejection)
         if sk:
@@ -4697,10 +4869,11 @@ static void bt_{m}_free({ct} a) {{ if (a) {{ free(a->data); free(a); }} }}"""
         need_keys = ("arr", t[1]) in self.gen_type_set
         need_vals = ("arr", t[2]) in self.gen_type_set
         E = f"bt_{m}_e"
+        eatomic = int(not self.has_ptr(t[1]) and not self.has_ptr(t[2]))
         s = f"""struct {E} {{ {k} k; {"uint64_t h; " if sk else ""}{v} v; }};
 static {ct} bt_{m}_new(void) {{
-    {ct} m = bt_alloc(sizeof *m); m->cap = 16; m->len = m->used = 0;
-    m->e = bt_zalloc(16, sizeof({E})); m->ctrl = bt_ctrl_new(16);
+    {ct} m = bt_gc_alloc(sizeof *m, 0); m->e = NULL; m->ctrl = NULL; m->cap = 16; m->len = m->used = 0;
+    m->e = bt_gc_zalloc(16 * sizeof({E}), {eatomic}); m->ctrl = bt_ctrl_new(16);
     return m;
 }}
 static inline int64_t bt_{m}_findh({ct} m, {k} k, uint64_t h) {{
@@ -4720,12 +4893,12 @@ __attribute__((noinline)) static void bt_{m}_rehash({ct} m) {{
     int64_t oc = m->cap, nc = oc;
     while ((m->len + 1) * 2 > nc) nc *= 2;   /* at most half full afterwards; deleted slots are dropped */
     {E} *oe = m->e; uint8_t *oct = m->ctrl;
-    m->e = bt_zalloc((size_t)nc, sizeof({E})); m->ctrl = bt_ctrl_new(nc); m->cap = nc; m->used = m->len;
+    m->e = bt_gc_zalloc((size_t)nc * sizeof({E}), {eatomic}); m->ctrl = bt_ctrl_new(nc); m->cap = nc; m->used = m->len;
     for (int64_t j = 0; j < oc; j++) if (oct[j] < 0x80) {{
         uint64_t hh = {old_h}, i = bt_ctrl_free_slot(m->ctrl, nc, hh);
         bt_ctrl_set(m->ctrl, nc, i, (uint8_t)(hh >> 57)); m->e[i] = oe[j];
     }}
-    free(oe); free(oct);
+    bt_gc_free(oe); bt_gc_free(oct);
 }}
 static {v} *bt_{m}_insert({ct} m, {k} k, uint64_t h, uint64_t j) {{
     if (m->ctrl[j] == BT_CEMPTY) {{          /* a deleted slot is reused without changing the load */
@@ -4766,7 +4939,7 @@ static inline bool bt_{m}_del({ct} m, {k} k) {{
     if (f < 0) return false;
     bt_ctrl_set(m->ctrl, m->cap, (uint64_t)f, BT_CDEL); m->len--; return true;
 }}
-static void bt_{m}_free({ct} m) {{ if (m) {{ free(m->e); free(m->ctrl); free(m); }} }}"""
+static void bt_{m}_free({ct} m) {{ if (m) {{ bt_gc_free(m->e); bt_gc_free(m->ctrl); bt_gc_free(m); }} }}"""
         if need_keys:
             s += f"""
 static bt_{ka} bt_{m}_keys({ct} m) {{

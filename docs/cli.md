@@ -58,6 +58,10 @@ bolt version
 |---|---|
 | `BOLT_THREADS` | Threads used by `par for` and parallel `sort()` at run time (default: all cores). `BOLT_THREADS=1` makes everything sequential. |
 | `BOLT_CC` | Default C backend compiler (may include arguments, e.g. `BOLT_CC="zig cc"`). |
+| `BOLT_GC` | `BOLT_GC=off` turns the garbage collector off for a run: memory is then only freed at exit. |
+| `BOLT_GC_LOG` | `BOLT_GC_LOG=1` prints one line per collection to stderr: live and freed memory, pause time. |
+| `BOLT_GC_MIN` | Bytes allocated before the first collection (default 32 MB). Later collections wait for at least as much as is live. |
+| `BOLT_GC_STRESS` | `BOLT_GC_STRESS=1` keeps the threshold at `BOLT_GC_MIN`, so collections happen far more often. For testing. |
 
 ## Examples
 
@@ -115,7 +119,7 @@ backend is in use:
 
 ```
 $ bolt version
-bolt 1.5.0
+bolt 1.6.0
 C backend: /usr/local/lib/python3.13/site-packages/ziglang/zig cc (clang 22)
 ```
 

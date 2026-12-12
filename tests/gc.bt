@@ -1,0 +1,71 @@
+// the garbage collector: memory is reused, and everything still reachable survives collections
+struct Person { name: str, tags: [str], scores: {str: i64} }
+enum Expr { Num(i64), Add([Expr]) }
+
+fn person(i: i64) -> Person {
+    var p = Person { name: "p" + to_str(i), tags: [], scores: {} }
+    for k in 0..i % 4 { push(p.tags, f"tag{k}-{i}") }
+    p.scores["x" + to_str(i % 3)] = i
+    return p
+}
+
+fn tree(d: i64) -> Expr {
+    if d == 0 { return Expr.Num(1) }
+    return Expr.Add([tree(d - 1), tree(d - 1)])
+}
+
+fn eval(e: Expr) -> i64 {
+    match e {
+        Num(v) => { return v }
+        Add(xs) => {
+            var s = 0
+            for x in xs { s += eval(x) }
+            return s
+        }
+    }
+}
+
+fn main() {
+    // a lot of garbage, a little kept
+    var keep: [Person] = []
+    var check = 0
+    for i in 0..100_000 {
+        let p = person(i)
+        check += len(p.tags) + len(p.name)
+        if i % 1000 == 0 { push(keep, p) }
+        let junk = split(repeat("a,b,", 20), ",")
+        check += len(junk)
+    }
+    gc()
+    var s = 0
+    for p in keep {
+        s += len(p.name) + len(p.tags)
+        for t in p.tags { s += len(t) }
+        for k, v in p.scores { s += v + len(k) }
+    }
+    println(check, " ", s, " ", len(keep))
+    println("heap is small: ", heap_size() < 20_000_000)
+
+    // deep structures built across collections
+    var total = 0
+    for r in 0..20 {
+        total += eval(tree(10))
+        gc()
+    }
+    println("trees: ", total)
+
+    // strings built by appending, across collections
+    var text = ""
+    for i in 0..20_000 {
+        text += to_str(i % 10)
+        if i % 5000 == 0 { gc() }
+    }
+    println(len(text), " ", substr(text, 9995, 10005))
+
+    // free() still releases memory at once
+    var big: [i64] = []
+    for i in 0..1_000_000 { push(big, i) }
+    let before = heap_size()
+    free(big)
+    println("free works: ", heap_size() < before)
+}

@@ -4,11 +4,11 @@
 
 <p align="center">
   <b>A small, fast, compiled programming language that reads like a mix of Rust, Go and Python.</b><br>
-  Bolt compiles through optimized C to native machine code: no runtime, no garbage collector, no VM.
+  Bolt compiles through optimized C to native machine code: a tiny runtime with a garbage collector and threads, no VM.
 </p>
 
 <p align="center">
-  <img alt="version 1.5.0" src="https://img.shields.io/badge/version-1.5.0-111111?style=flat-square">
+  <img alt="version 1.6.0" src="https://img.shields.io/badge/version-1.6.0-111111?style=flat-square">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-111111?style=flat-square"></a>
   <img alt="Linux, macOS and Windows" src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-111111?style=flat-square">
   <a href="https://github.com/DevMatyz/bolt-code/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/DevMatyz/bolt-code/ci.yml?branch=main&style=flat-square&label=tests"></a>
@@ -219,7 +219,7 @@ fn main() {
 
 | Example | What it shows |
 |---|---|
-| [`http_server.bt`](examples/http_server.bt) | A web server: HTML page, JSON API, POST echo |
+| [`http_server.bt`](examples/http_server.bt) | A web server: HTML page, JSON API, POST echo, one thread per request |
 | [`discord_bot.bt`](examples/discord_bot.bt) | A real-time Discord bot on the WebSocket gateway: `!ping`, `!roll`, `!fib` |
 | [`discord_webhook.bt`](examples/discord_webhook.bt) | Post a message with an embed to a Discord channel |
 | [`parallel.bt`](examples/parallel.bt) | `par for` on every core |
@@ -244,6 +244,9 @@ is honest about what Bolt can't do yet.
 - **System and network:** TCP sockets, environment variables, shell commands, and the `json` and `http`
   (client with https, plus server helpers) modules
 - **Modules** with `import "file"` and **C interop** with `extern fn`
+- **Threads:** `spawn f(x)` runs a function on a background thread, `join(t)` gets its result; typed
+  channels (`chan[T]` with `send`, `recv`, `for v in c`) and `mutex` for sharing
+- **Garbage collector:** memory is reclaimed automatically, with every thread's heap collected together
 - **Multi-core in one keyword:** `par for i in 0..n { ... }` with automatic reductions and compile-time data-race checks
 - **Two build modes:** fastest by default, or `--safe` with bounds and division checks (hoisted out of loops, so nearly free)
 - **Built-in testing:** `bolt test` runs every `test_` function, each isolated in its own process
@@ -284,11 +287,11 @@ docs/                 documentation (start at docs/README.md)
 
 ## Status & limitations
 
-Bolt 1.5 is a complete, usable language for command-line tools, web services, bots, algorithms, simulations,
+Bolt 1.6 is a complete, usable language for command-line tools, web services, bots, algorithms, simulations,
 data crunching and competitive programming, on Linux, macOS and Windows. Things it does **not** have yet:
-generics, closures, a GUI toolkit, async I/O, general-purpose threads (`par for` covers data parallelism), and a
-package manager. Memory is freed at exit or with `free()`; there is no GC
-(see [Memory model](docs/guide.md#20-memory-model)).
+generics, closures, a GUI toolkit, async I/O and a package manager. Memory is reclaimed by a conservative,
+stop-the-world garbage collector (see [Garbage collection](docs/guide.md#21-garbage-collection-and-memory));
+no collection runs while a `par for` is in progress.
 
 ## License
 

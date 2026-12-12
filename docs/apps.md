@@ -13,25 +13,30 @@ work on Linux, macOS and Windows.
 
 ## A web server
 
-[`examples/http_server.bt`](../examples/http_server.bt) serves an HTML page and a JSON API in about 50 lines:
+[`examples/http_server.bt`](../examples/http_server.bt) serves an HTML page and a JSON API in about 70 lines.
+Each connection is handled on its own thread, so a slow client doesn't hold up the others:
 
 ```bolt
 import "http"
 import "json"
 
+fn handle(conn: i64) {
+    let req = http_read_request(conn)
+    if http_path(req) == "/api/hello" {
+        var o = json_obj()
+        o = json_add_str(o, "message", "hello, " + http_query_param(req, "name"))
+        http_respond(conn, 200, "application/json", json_end(o))
+    } else {
+        http_respond(conn, 200, "text/html", "<h1>Hello from Bolt</h1>")
+    }
+    tcp_close(conn)
+}
+
 fn main() {
     let server = tcp_listen(8080)
     loop {
         let conn = tcp_accept(server)
-        let req = http_read_request(conn)
-        if http_path(req) == "/api/hello" {
-            var o = json_obj()
-            o = json_add_str(o, "message", "hello, " + http_query_param(req, "name"))
-            http_respond(conn, 200, "application/json", json_end(o))
-        } else {
-            http_respond(conn, 200, "text/html", "<h1>Hello from Bolt</h1>")
-        }
-        tcp_close(conn)
+        spawn handle(conn)            // one thread per request
     }
 }
 ```
@@ -40,8 +45,11 @@ fn main() {
 bolt run examples/http_server.bt        # then open http://localhost:8080
 ```
 
-It handles one connection at a time, which is plenty for tools, dashboards and local services. It speaks plain
-HTTP; put it behind a reverse proxy such as Caddy or nginx if it must serve https on the internet.
+Data that every request touches, like the example's visit counter, is shared between threads: guard it with a
+`mutex` ([threads](guide.md#9-threads-and-channels)). The garbage collector keeps memory flat however long the
+server runs. It speaks plain HTTP; put it behind a reverse proxy such as Caddy or nginx if it must serve https
+on the internet. A thread per connection is fine for hundreds of clients at once; Bolt has no async I/O for
+tens of thousands.
 
 ## Calling web APIs
 
@@ -115,7 +123,7 @@ machine with the same operating system. It doesn't need Bolt, Python or a C comp
 
 ## Using C libraries
 
-Any C library is one `extern fn` away (see the [guide](guide.md#17-calling-c-extern-fn)). For example, SQLite's
+Any C library is one `extern fn` away (see the [guide](guide.md#18-calling-c-extern-fn)). For example, SQLite's
 version function:
 
 ```bolt
@@ -137,8 +145,8 @@ Be realistic about these before starting a big project:
 
 - **No GUI toolkit.** Desktop apps with windows and buttons need a C library through `extern fn` and
   wrappers. A web page served by Bolt is often the easier interface.
-- **No async I/O or general-purpose threads.** A server built with `tcp_accept` (HTTP or WebSocket) handles
-  one connection at a time. A client can still juggle work with timeouts: `ws_recv(ws, ms)` and `tcp_wait`.
+- **No async I/O.** Concurrency comes from threads (`spawn`, channels, mutexes): fine for hundreds of
+  connections, but each thread has its own stack, so not for tens of thousands at once.
 - **TLS needs OpenSSL on the machine** (see [Network](reference.md#network-tcp-tls-websockets)). Without it,
   `http` falls back to curl and `wss://` doesn't work.
 - **No generics or closures**, so containers of your own types are written per type.

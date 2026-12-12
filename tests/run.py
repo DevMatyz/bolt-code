@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Bolt's test suite, on any OS (Linux, macOS, Windows).
 
-- every tests/*.bt is run normally and with --safe, and its output must equal tests/<name>.expected;
+- every tests/*.bt is run normally, with --safe, and with the garbage collector running very often, and its
+  output must equal tests/<name>.expected;
 - every tests/errors/*.bt must be rejected by the compiler;
 - `bolt test` must pass on examples/calc.bt and fail on tests/testmode/failing.bt;
 - tests/net/*.bt exercise the operating-system and network built-ins.
@@ -82,6 +83,17 @@ def main():
                 passed += 1
             else:
                 failed.append(f"{name} {' '.join(mode)}".strip())
+    # again with the garbage collector running every 20 KB of allocation, to catch anything it frees too early
+    stress = {**os.environ, "BOLT_GC_STRESS": "1", "BOLT_GC_MIN": "20000"}
+    for src in sorted(glob.glob(os.path.join(HERE, "*.bt"))):
+        name = os.path.basename(src)
+        with open(src[:-3] + ".expected") as f:
+            want = f.read().replace("\r\n", "\n")
+        r = subprocess.run([*BOLT, "run", name], cwd=HERE, capture_output=True, text=True, env=stress)
+        if (r.stdout + r.stderr).replace("\r\n", "\n").rstrip("\n") == want.rstrip("\n"):
+            passed += 1
+        else:
+            failed.append(f"{name} (collector stress test)")
     for src in sorted(glob.glob(os.path.join(HERE, "errors", "*.bt"))):
         rc, _ = bolt("check", src)
         if rc != 0:

@@ -1,0 +1,92 @@
+// threads: spawn and join, channels, mutexes
+struct Task { id: i64, words: [str] }
+
+fn square_sum(from: i64, to: i64) -> i64 {
+    var s = 0
+    for i in from..to { s += i * i }
+    return s
+}
+
+fn shout(t: Task) -> [str] {
+    var out: [str] = []
+    for w in t.words { push(out, upper(w) + "!") }
+    return out
+}
+
+fn producer(c: chan[i64], n: i64) {
+    for i in 1..n + 1 { send(c, i) }
+    close(c)
+}
+
+fn worker(id: i64, jobs: chan[str], results: chan[str]) {
+    for j in jobs { send(results, j + "@" + to_str(len(j))) }
+    send(results, "done " + to_str(id * 0))
+}
+
+fn bump(counter: [i64], m: mutex, times: i64) {
+    for i in 0..times {
+        lock(m)
+        counter[0] += 1
+        unlock(m)
+    }
+}
+
+fn nothing() {}
+
+fn main() {
+    // results come back through join
+    var ts: [thread[i64]] = []
+    for k in 0..4 { push(ts, spawn square_sum(k * 250, (k + 1) * 250)) }
+    var total = 0
+    for t in ts { total += join(t) }
+    println("sum of squares: ", total, " ", total == square_sum(0, 1000))
+
+    // structs and arrays in and out
+    let s = spawn shout(Task { id: 1, words: ["hi", "there"] })
+    println(join(s))
+    println(join(s)[1])                       // joining twice gives the same result
+
+    // a bounded channel: the producer waits while 4 values are queued
+    let c: chan[i64] = channel(4)
+    let p = spawn producer(c, 100)
+    var got = 0
+    for v in c { got += v }
+    join(p)
+    println("received ", got, ", queued ", len(c))
+    println("after close: ", recv(c))        // a closed, empty channel gives the zero value
+
+    // a pool of workers sharing one job channel
+    let jobs: chan[str] = channel()
+    let results: chan[str] = channel()
+    var pool: [thread] = []
+    for i in 0..3 { push(pool, spawn worker(i, jobs, results)) }
+    for i in 0..30 { send(jobs, "job" + to_str(i)) }
+    close(jobs)
+    for w in pool { join(w) }
+    close(results)
+    var lines: [str] = []
+    for r in results { push(lines, r) }
+    sort(lines)
+    println(len(lines), " ", lines[0], " ", lines[3], " ", lines[32])
+
+    // a mutex around shared data
+    let counter = [0]
+    let m = mutex()
+    var bumpers: [thread] = []
+    for i in 0..4 { push(bumpers, spawn bump(counter, m, 2500)) }
+    for b in bumpers { join(b) }
+    println("counter: ", counter[0])
+
+    // ready() waits with a timeout
+    let empty: chan[str] = channel()
+    println("ready: ", ready(empty, 20))
+    send(empty, "x")
+    println("ready: ", ready(empty, 20), " ", recv(empty))
+    let lists: chan[[i64]] = channel(1)
+    close(lists)
+    println("zero array: ", len(recv(lists)))
+
+    let n = spawn nothing()
+    join(n)
+    println("done: ", is_done(n))
+}

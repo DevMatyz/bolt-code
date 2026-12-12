@@ -1,0 +1,4 @@
+fn main() {
+    let c: chan[i64] = channel()
+    send(c, "text")
+}

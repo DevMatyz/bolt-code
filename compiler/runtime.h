@@ -190,26 +190,477 @@ static void *bt_zalloc(size_t n, size_t sz) {
     return p;
 }
 
+/* ---------- clock (used by the collector and by clock_ns) ---------- */
+static int64_t bt_clock_ns(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER f; LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (int64_t)((double)c.QuadPart * (1e9 / (double)f.QuadPart));
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#endif
+}
+
+/* per-thread string state, declared here because the collector treats it as a root (see string memory below) */
+static _Thread_local char *bt_arena_p = NULL, *bt_arena_end = NULL;
+static _Thread_local char *bt_big_ptr = NULL;
+static _Thread_local size_t bt_big_used = 0, bt_big_cap = 0;
+static _Thread_local int bt_capping;
+static _Thread_local bt_str bt_capstr;
+
+/* ---------- garbage collector ----------
+   Mark and sweep, conservative and non-moving. Every array, map, string buffer, channel and thread record is a
+   malloc'd block with a 16-byte header that points to its record in a table. A collection stops every thread
+   (each one pauses the next time it allocates, and a thread blocked in a system call, a channel or a join counts
+   as stopped), treats every word on the threads' stacks as a possible pointer, marks what those words reach,
+   following the blocks that can hold pointers, and frees the rest. Blocks that hold no pointers (string bytes,
+   arrays of numbers) are never scanned. Nothing ever moves, so C code and interior pointers (a substring, an
+   element's address) stay valid. A collection starts when the program has allocated as much again as was live
+   after the last one (at least BT_GC_MIN). BOLT_GC=off turns collection off; BOLT_GC_LOG=1 reports each one. */
+#include <setjmp.h>
+#if defined(_WIN32)
+static inline void bt_mutex_init(bt_mutex_t *m) { InitializeSRWLock(m); }
+static inline void bt_cond_init(bt_cond_t *c) { InitializeConditionVariable(c); }
+static inline int bt_mutex_trylock(bt_mutex_t *m) { return TryAcquireSRWLockExclusive(m) != 0; }
+static inline void bt_cond_timedwait_ms(bt_cond_t *c, bt_mutex_t *m, int64_t ms) {
+    SleepConditionVariableSRW(c, m, (DWORD)(ms < 0 ? 0 : ms), 0);
+}
+#else
+static inline void bt_mutex_init(bt_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static inline void bt_cond_init(bt_cond_t *c) { pthread_cond_init(c, NULL); }
+static inline int bt_mutex_trylock(bt_mutex_t *m) { return pthread_mutex_trylock(m) == 0; }
+static inline void bt_cond_timedwait_ms(bt_cond_t *c, bt_mutex_t *m, int64_t ms) {
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    if (ms < 0) ms = 0;
+    ts.tv_sec += (time_t)(ms / 1000); ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(c, m, &ts);
+}
+#endif
+
+#define BT_GC_HDR 16                          /* header before every block: its record (keeps 16-byte alignment) */
+#define BT_GC_BLKN 1024                       /* records per table block */
+#define BT_GC_ATOMIC (1ULL << 63)             /* the block holds no pointers: never scanned */
+#define BT_GC_MARK (1ULL << 62)
+#define BT_GC_SIZE(x) ((x) & ((1ULL << 56) - 1))
+#define BT_GC_MIN bt_gc_min                   /* never collect before this much has been allocated */
+#define BT_GC_FLUSH bt_gc_flush               /* threads report what they allocated in steps of this size */
+static int64_t bt_gc_min = (int64_t)32 << 20, bt_gc_flush = (int64_t)1 << 18;   /* BOLT_GC_MIN sets both */
+typedef struct { char *blk; uint64_t sz; } bt_gc_rec;     /* blk is NULL once the block was freed with free() */
+typedef struct bt_gc_blk { struct bt_gc_blk *next; int64_t n; bt_gc_rec r[BT_GC_BLKN]; } bt_gc_blk;
+enum { BT_RUNNING, BT_PARKED, BT_NATIVE, BT_DEAD };
+/* One context per thread that allocates. Mutators (the main thread and spawned threads) have their stacks scanned;
+   par for workers don't, because no collection runs while a par for does. */
+typedef struct bt_gctx {
+    struct bt_gctx *next;
+    bt_gc_blk *blocks;                        /* newest first; only the first has free records */
+    int mutator, state;
+    char *lo, *hi;                            /* the stack to scan: lo is where the thread stopped */
+    char **arena_p, **big_ptr; bt_str *capstr;   /* the thread's string state (NULL once it has exited) */
+    void *root;                               /* a spawned thread's record */
+    int64_t since;                            /* bytes allocated and not yet reported */
+} bt_gctx;
+static _Thread_local bt_gctx *bt_me;
+static struct {
+    bt_mutex_t mu; bt_cond_t cv;
+    bt_gctx *ctxs, *orphans;                  /* orphans: records of threads that have exited */
+    _Atomic int req;                          /* a collection is waiting for threads to stop */
+    _Atomic int inhibit;                      /* par for loops running */
+    _Atomic int nmut;                         /* mutator threads alive */
+    int active, off, log, stress;
+    _Atomic int64_t since, freed, limit;
+    int64_t live, count;
+    uintptr_t *st; bt_gc_rec **rs; size_t n; uintptr_t lo, hi;   /* during a collection: blocks by address */
+    uintptr_t clo, chi; bt_gc_rec *crec;                         /* the block found last (pointers cluster) */
+    void *sorted, *scratch;                                      /* bt_gc_sort's result and spare buffer */
+    bt_gc_rec **stack; size_t sp, scap;                          /* the mark stack */
+} bt_gc = { .mu = BT_MUTEX_INIT, .cv = BT_COND_INIT, .nmut = 1, .limit = (int64_t)32 << 20 };
+
+__attribute__((noinline)) static char *bt_stack_here(void) { return (char *)__builtin_frame_address(0); }
+static bt_gctx *bt_gc_ctx_add(int mutator, int state, void *root) {
+    bt_gctx *g = calloc(1, sizeof *g);
+    if (!g) { fprintf(stderr, "out of memory\n"); exit(102); }
+    g->mutator = mutator; g->state = state; g->root = root;
+    bt_mutex_lock(&bt_gc.mu);
+    g->next = bt_gc.ctxs; bt_gc.ctxs = g;
+    bt_mutex_unlock(&bt_gc.mu);
+    return g;
+}
+static void bt_gc_own(bt_gctx *g) {           /* the calling thread's string state becomes g's roots */
+    g->arena_p = &bt_arena_p; g->big_ptr = &bt_big_ptr; g->capstr = &bt_capstr;
+    bt_me = g;
+}
+static bt_gctx *bt_gc_me_slow(void) { bt_gctx *g = bt_gc_ctx_add(0, BT_RUNNING, NULL); bt_gc_own(g); return g; }
+static inline bt_gctx *bt_gc_me(void) { bt_gctx *g = bt_me; return __builtin_expect(g != NULL, 1) ? g : bt_gc_me_slow(); }
+static void bt_gc_init(void *stack_base) {
+    const char *e = getenv("BOLT_GC");
+    bt_gc.off = e && (!strcmp(e, "off") || !strcmp(e, "0"));
+    e = getenv("BOLT_GC_LOG");
+    bt_gc.log = e && *e && strcmp(e, "0");
+    e = getenv("BOLT_GC_STRESS");               /* testing: collect every BOLT_GC_MIN bytes, however big the heap */
+    bt_gc.stress = e && *e && strcmp(e, "0");
+    e = getenv("BOLT_GC_MIN");                  /* bytes; small values make collections frequent (for testing) */
+    if (e && atoll(e) > 0) {
+        bt_gc_min = atoll(e);
+        bt_gc_flush = bt_gc_min / 8 > 64 ? bt_gc_min / 8 : 64;
+        atomic_store(&bt_gc.limit, bt_gc_min);
+    }
+    bt_gc.orphans = bt_gc_ctx_add(0, BT_RUNNING, NULL);
+    bt_gctx *g = bt_gc_ctx_add(1, BT_RUNNING, NULL);
+    g->hi = (char *)stack_base + 2 * sizeof(void *);
+    bt_gc_own(g);
+}
+static bt_gc_blk *bt_gc_newblk(bt_gctx *g) {
+    bt_gc_blk *b = malloc(sizeof *b);
+    if (!b) { fprintf(stderr, "out of memory\n"); exit(102); }
+    b->n = 0; b->next = g->blocks; g->blocks = b;
+    return b;
+}
+static inline bt_gc_rec *bt_gc_rec_new(bt_gctx *g) {
+    bt_gc_blk *b = g->blocks;
+    if (__builtin_expect(!b || b->n == BT_GC_BLKN, 0)) b = bt_gc_newblk(g);
+    return &b->r[b->n++];
+}
+static void bt_gc_collect(int forced);
+static void bt_gc_park(void);
+static void bt_gc_slow(bt_gctx *g) {
+    if (g->since >= BT_GC_FLUSH) {
+        int64_t s = atomic_fetch_add_explicit(&bt_gc.since, g->since, memory_order_relaxed) + g->since;
+        g->since = 0;
+        if (s >= atomic_load_explicit(&bt_gc.limit, memory_order_relaxed)) bt_gc_collect(0);
+    }
+    if (atomic_load_explicit(&bt_gc.req, memory_order_acquire)) bt_gc_park();
+}
+static inline void bt_gc_account(bt_gctx *g, int64_t n) {
+    g->since += n;
+    if (__builtin_expect(g->since >= BT_GC_FLUSH || atomic_load_explicit(&bt_gc.req, memory_order_relaxed), 0))
+        bt_gc_slow(g);
+}
+__attribute__((noinline, cold)) static void *bt_gc_retry(size_t n, int zero) {   /* malloc failed: collect, retry */
+    bt_gc_collect(1);
+    void *b = zero ? calloc(1, n) : malloc(n);
+    if (!b) { fprintf(stderr, "out of memory\n"); exit(102); }
+    return b;
+}
+static inline void *bt_gc_new(size_t n, int atomic, int zero) {
+    bt_gctx *g = bt_gc_me();
+    bt_gc_account(g, (int64_t)n);              /* may collect: before the new block exists */
+    char *b = zero ? calloc(1, BT_GC_HDR + n) : malloc(BT_GC_HDR + n);
+    if (__builtin_expect(!b, 0)) b = bt_gc_retry(BT_GC_HDR + n, zero);
+    bt_gc_rec *r = bt_gc_rec_new(g);
+    r->blk = b; r->sz = (uint64_t)n | (atomic ? BT_GC_ATOMIC : 0);
+    *(bt_gc_rec **)b = r;
+    return b + BT_GC_HDR;
+}
+/* atomic: the block will never hold a pointer to another block */
+static void *bt_gc_alloc(size_t n, int atomic) { return bt_gc_new(n, atomic, 0); }
+static void *bt_gc_zalloc(size_t n, int atomic) { return bt_gc_new(n, atomic, 1); }
+static void *bt_gc_realloc(void *p, size_t n) {
+    bt_gc_rec *r = *(bt_gc_rec **)((char *)p - BT_GC_HDR);
+    int64_t grow = (int64_t)n - (int64_t)BT_GC_SIZE(r->sz);
+    if (grow > 0) bt_gc_account(bt_gc_me(), grow);   /* may collect, which can move records: look again */
+    r = *(bt_gc_rec **)((char *)p - BT_GC_HDR);
+    char *b = realloc((char *)p - BT_GC_HDR, BT_GC_HDR + n);
+    if (!b) { fprintf(stderr, "out of memory\n"); exit(102); }
+    r->blk = b; r->sz = (uint64_t)n | (r->sz & BT_GC_ATOMIC);
+    return b + BT_GC_HDR;
+}
+/* free(x) in Bolt: give a block back now instead of at the next collection */
+static void bt_gc_free(void *p) {
+    if (!p) return;
+    char *b = (char *)p - BT_GC_HDR;
+    bt_gc_rec *r = *(bt_gc_rec **)b;
+    atomic_fetch_add_explicit(&bt_gc.freed, (int64_t)BT_GC_SIZE(r->sz), memory_order_relaxed);
+    r->blk = NULL;
+    free(b);
+}
+
+/* ---- stopping the world ---- */
+static void bt_gc_park(void) {                 /* called by a thread that sees a collection waiting for it */
+    bt_gctx *g = bt_me;
+    if (!g || !g->mutator) return;
+    jmp_buf regs; setjmp(regs);                 /* registers go on the stack, where the collector looks */
+    bt_mutex_lock(&bt_gc.mu);
+    if (bt_gc.active) {
+        g->lo = bt_stack_here(); g->state = BT_PARKED;
+        bt_cond_broadcast(&bt_gc.cv);
+        while (bt_gc.active) bt_cond_wait(&bt_gc.cv, &bt_gc.mu);
+        g->state = BT_RUNNING;
+    }
+    bt_mutex_unlock(&bt_gc.mu);
+}
+/* Around a call that can block (I/O, sleeping, waiting for another thread): the thread counts as stopped while it
+   waits, so it never holds up a collection. The code inside must not allocate. */
+__attribute__((noinline)) static int bt_gc_native_begin(void) {
+    bt_gctx *g = bt_me;
+    if (atomic_load_explicit(&bt_gc.nmut, memory_order_acquire) <= 1 || !g || !g->mutator) return 0;
+    bt_mutex_lock(&bt_gc.mu);
+    g->lo = (char *)__builtin_frame_address(0); g->state = BT_NATIVE;
+    bt_cond_broadcast(&bt_gc.cv);
+    bt_mutex_unlock(&bt_gc.mu);
+    return 1;
+}
+static void bt_gc_native_end(int on) {
+    if (!on) return;
+    bt_mutex_lock(&bt_gc.mu);
+    while (bt_gc.active) bt_cond_wait(&bt_gc.cv, &bt_gc.mu);
+    bt_me->state = BT_RUNNING;
+    bt_mutex_unlock(&bt_gc.mu);
+}
+#define BT_BLOCKING(...) do { jmp_buf bt_regs_; setjmp(bt_regs_); int bt_on_ = bt_gc_native_begin(); \
+                              __VA_ARGS__; bt_gc_native_end(bt_on_); } while (0)
+/* par for: no collection while one runs (its workers aren't stopped or scanned) */
+static void bt_gc_par_begin(void) {
+    for (;;) {
+        bt_mutex_lock(&bt_gc.mu);
+        if (!bt_gc.active) {
+            atomic_fetch_add_explicit(&bt_gc.inhibit, 1, memory_order_acq_rel);
+            bt_mutex_unlock(&bt_gc.mu);
+            return;
+        }
+        bt_mutex_unlock(&bt_gc.mu);
+        bt_gc_park();
+    }
+}
+static void bt_gc_par_end(void) { atomic_fetch_sub_explicit(&bt_gc.inhibit, 1, memory_order_acq_rel); }
+
+/* ---- marking ---- */
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 8)
+#define BT_NO_ASAN __attribute__((no_sanitize("address")))
+#else
+#define BT_NO_ASAN
+#endif
+BT_NO_ASAN static inline void bt_gc_mark(uintptr_t w) {
+    if (w < bt_gc.lo || w > bt_gc.hi) return;
+    if (w >= bt_gc.clo && w <= bt_gc.chi) return;        /* the block found last: already marked */
+    size_t a = 0, b = bt_gc.n;                  /* the last block starting at or before w */
+    while (b - a > 1) { size_t m = (a + b) >> 1; if (bt_gc.st[m] <= w) a = m; else b = m; }
+    bt_gc_rec *r = bt_gc.rs[a];
+    /* a pointer anywhere inside the block, or just past its end (the end of a loop over it), keeps it */
+    uintptr_t end = bt_gc.st[a] + BT_GC_HDR + BT_GC_SIZE(r->sz);
+    if (w < bt_gc.st[a] || w > end) return;
+    bt_gc.clo = bt_gc.st[a]; bt_gc.chi = end;
+    if (r->sz & BT_GC_MARK) return;
+    r->sz |= BT_GC_MARK;
+    if (r->sz & BT_GC_ATOMIC) return;
+    if (bt_gc.sp == bt_gc.scap) {
+        bt_gc.scap = bt_gc.scap ? bt_gc.scap * 2 : 4096;
+        bt_gc.stack = realloc(bt_gc.stack, bt_gc.scap * sizeof *bt_gc.stack);
+        if (!bt_gc.stack) { fprintf(stderr, "out of memory\n"); exit(102); }
+    }
+    bt_gc.stack[bt_gc.sp++] = r;
+}
+BT_NO_ASAN static void bt_gc_scan(const char *lo, const char *hi) {
+    uintptr_t a = ((uintptr_t)lo + sizeof(void *) - 1) & ~(uintptr_t)(sizeof(void *) - 1);
+    for (; a + sizeof(void *) <= (uintptr_t)hi; a += sizeof(void *)) bt_gc_mark(*(const uintptr_t *)a);
+}
+/* Sorts records by block address. They arrive as long ascending runs (malloc hands out rising addresses, and each
+   table block holds records in allocation order), so a natural merge sort, which merges neighbouring runs,
+   takes a few linear passes. */
+typedef struct { uintptr_t k; bt_gc_rec *r; } bt_gc_ent;
+static void bt_gc_sort(bt_gc_ent *a, size_t n) {
+    if (n < 2) return;
+    size_t *runs = malloc((n + 1) * sizeof *runs), nr = 0;   /* start of each ascending run, then n */
+    bt_gc_ent *tmp = malloc(n * sizeof *tmp);
+    if (!runs || !tmp) { fprintf(stderr, "out of memory\n"); exit(102); }
+    runs[nr++] = 0;
+    for (size_t i = 1; i < n; i++) if (a[i].k < a[i - 1].k) runs[nr++] = i;
+    runs[nr] = n;
+    while (nr > 1) {                           /* merge neighbouring runs until one is left */
+        size_t w = 0, r = 0;
+        for (; r + 1 < nr; r += 2) {
+            size_t lo = runs[r], mid = runs[r + 1], hi = runs[r + 2], x = lo, y = mid, o = lo;
+            while (x < mid && y < hi) tmp[o++] = a[y].k < a[x].k ? a[y++] : a[x++];
+            while (x < mid) tmp[o++] = a[x++];
+            while (y < hi) tmp[o++] = a[y++];
+            runs[w++] = lo;
+        }
+        if (r < nr) { memcpy(tmp + runs[r], a + runs[r], (n - runs[r]) * sizeof *a); runs[w++] = runs[r]; }
+        runs[w] = n; nr = w;
+        bt_gc_ent *t = a; a = tmp; tmp = t;
+    }
+    free(runs);
+    bt_gc.sorted = a; bt_gc.scratch = tmp;
+}
+/* Sweep one context: free unmarked blocks, keep the rest packed at the front of its table. A context whose thread
+   has exited hands its survivors to the orphans. Returns the bytes kept. */
+static int64_t bt_gc_sweep(bt_gctx *g, int64_t *freed) {
+    int dead = g->state == BT_DEAD;
+    bt_gctx *dst = dead ? bt_gc.orphans : g;
+    size_t nb = 0;
+    for (bt_gc_blk *b = g->blocks; b; b = b->next) nb++;
+    bt_gc_blk **bl = malloc((nb ? nb : 1) * sizeof *bl), *b;
+    if (!bl) { fprintf(stderr, "out of memory\n"); exit(102); }
+    nb = 0;
+    for (b = g->blocks; b; b = b->next) bl[nb++] = b;
+    size_t wb = 0; int64_t wi = 0, kept = 0, nkept = 0;
+    for (size_t i = nb; i-- > 0;) {             /* oldest block first */
+        b = bl[i];
+        for (int64_t j = 0; j < b->n; j++) {
+            bt_gc_rec r = b->r[j];
+            if (!r.blk) continue;
+            if (!(r.sz & BT_GC_MARK)) { *freed += (int64_t)BT_GC_SIZE(r.sz); free(r.blk); continue; }
+            r.sz &= ~BT_GC_MARK;
+            kept += (int64_t)BT_GC_SIZE(r.sz); nkept++;
+            bt_gc_rec *to;
+            if (dead) to = bt_gc_rec_new(dst);
+            else {
+                if (wi == BT_GC_BLKN) { wb++; wi = 0; }
+                to = &bl[nb - 1 - wb]->r[wi++];
+            }
+            *to = r;
+            *(bt_gc_rec **)r.blk = to;
+        }
+    }
+    if (dead) {
+        for (size_t i = 0; i < nb; i++) free(bl[i]);
+        g->blocks = NULL;
+    } else {
+        /* blocks oldest-first are bl[nb-1], bl[nb-2], ...; the first wb+1 of them hold the survivors */
+        size_t used = nkept ? wb + 1 : 0;
+        g->blocks = NULL;
+        for (size_t k = 0; k < used; k++) {    /* relink, newest (the partly full one) first */
+            b = bl[nb - 1 - k];
+            b->n = k == wb ? wi : BT_GC_BLKN;
+            b->next = g->blocks; g->blocks = b;
+        }
+        for (size_t k = used; k < nb; k++) free(bl[nb - 1 - k]);
+    }
+    free(bl);
+    return kept;
+}
+static void bt_gc_run(bt_gctx *self) {
+    int64_t t0 = bt_clock_ns();
+    /* every block, sorted by address, so a word can be looked up by binary search */
+    size_t n = 0;
+    for (bt_gctx *g = bt_gc.ctxs; g; g = g->next)
+        for (bt_gc_blk *b = g->blocks; b; b = b->next) n += (size_t)b->n;
+    bt_gc.rs = malloc((n ? n : 1) * sizeof *bt_gc.rs);
+    bt_gc.st = malloc((n ? n : 1) * sizeof *bt_gc.st);
+    bt_gc_ent *ents = malloc((n ? n : 1) * sizeof *ents);
+    if (!bt_gc.rs || !bt_gc.st || !ents) { fprintf(stderr, "out of memory\n"); exit(102); }
+    n = 0;
+    for (bt_gctx *g = bt_gc.ctxs; g; g = g->next) {
+        size_t nb = 0;                          /* table blocks oldest first, to keep the runs long */
+        for (bt_gc_blk *b = g->blocks; b; b = b->next) nb++;
+        bt_gc_blk **bl = malloc((nb ? nb : 1) * sizeof *bl);
+        if (!bl) { fprintf(stderr, "out of memory\n"); exit(102); }
+        nb = 0;
+        for (bt_gc_blk *b = g->blocks; b; b = b->next) bl[nb++] = b;
+        while (nb-- > 0)
+            for (int64_t j = 0; j < bl[nb]->n; j++)
+                if (bl[nb]->r[j].blk) { ents[n].k = (uintptr_t)bl[nb]->r[j].blk; ents[n].r = &bl[nb]->r[j]; n++; }
+        free(bl);
+    }
+    bt_gc.sorted = ents; bt_gc.scratch = NULL;
+    bt_gc_sort(ents, n);
+    bt_gc_ent *se = bt_gc.sorted;
+    for (size_t i = 0; i < n; i++) { bt_gc.st[i] = se[i].k; bt_gc.rs[i] = se[i].r; }
+    free(bt_gc.sorted); free(bt_gc.scratch);
+    bt_gc.n = n;
+    bt_gc.clo = 1; bt_gc.chi = 0;
+    int64_t t1 = bt_clock_ns();
+    bt_gc.lo = n ? bt_gc.st[0] : 1;
+    bt_gc.hi = n ? bt_gc.st[n - 1] + BT_GC_HDR + BT_GC_SIZE(bt_gc.rs[n - 1]->sz) : 0;
+    /* roots: stacks of the mutator threads, every thread's current string buffers, spawned threads' records */
+    for (bt_gctx *g = bt_gc.ctxs; g; g = g->next) {
+        g->since = 0;
+        if (g->state == BT_DEAD) continue;
+        if (g->mutator && g->hi && g->lo && (g == self || g->state != BT_RUNNING)) bt_gc_scan(g->lo, g->hi);
+        if (g->arena_p) {
+            bt_gc_mark((uintptr_t)*g->arena_p); bt_gc_mark((uintptr_t)*g->arena_p - 1);
+            bt_gc_mark((uintptr_t)*g->big_ptr); bt_gc_mark((uintptr_t)g->capstr->ptr);
+        }
+        bt_gc_mark((uintptr_t)g->root);
+    }
+    while (bt_gc.sp) {
+        bt_gc_rec *r = bt_gc.stack[--bt_gc.sp];
+        bt_gc_scan(r->blk + BT_GC_HDR, r->blk + BT_GC_HDR + BT_GC_SIZE(r->sz));
+    }
+    free(bt_gc.rs); free(bt_gc.st); bt_gc.rs = NULL; bt_gc.st = NULL;
+    int64_t t2 = bt_clock_ns();
+    /* sweep; contexts of exited threads are emptied into the orphans (swept first, so what moves there now
+       isn't swept twice) and removed */
+    int64_t live = 0, freed = 0;
+    live += bt_gc_sweep(bt_gc.orphans, &freed);
+    for (bt_gctx **pg = &bt_gc.ctxs; *pg;) {
+        bt_gctx *g = *pg;
+        if (g == bt_gc.orphans) { pg = &g->next; continue; }
+        live += bt_gc_sweep(g, &freed);
+        if (g->state == BT_DEAD) { *pg = g->next; free(g); } else pg = &g->next;
+    }
+    bt_gc.live = live; bt_gc.count++;
+    atomic_store(&bt_gc.since, 0); atomic_store(&bt_gc.freed, 0);
+    atomic_store(&bt_gc.limit, live > BT_GC_MIN && !bt_gc.stress ? live : BT_GC_MIN);
+    if (bt_gc.log)
+        fprintf(stderr, "gc %" PRId64 ": %.1f MB live, %.1f MB freed, %.2f ms (%zu blocks: index %.2f, mark %.2f, "
+                "sweep %.2f)\n", bt_gc.count, live / 1048576.0, freed / 1048576.0, (bt_clock_ns() - t0) / 1e6, n,
+                (t1 - t0) / 1e6, (t2 - t1) / 1e6, (bt_clock_ns() - t2) / 1e6);
+}
+static void bt_gc_later(void) {                 /* couldn't collect now: try again after a little more allocation */
+    int64_t l = atomic_load(&bt_gc.limit), s = atomic_load(&bt_gc.since);
+    atomic_store(&bt_gc.limit, s + (l / 4 > BT_GC_MIN / 4 ? l / 4 : BT_GC_MIN / 4));
+}
+/* forced: gc() or out of memory. Returns after collecting, or without collecting if another thread kept running
+   (it gets another chance soon) or a par for is running. */
+static void bt_gc_collect(int forced) {
+    bt_gctx *g = bt_gc_me();
+    if (bt_gc.off || !g->mutator) return;
+    if (atomic_load(&bt_gc.inhibit)) { bt_gc_later(); return; }
+    jmp_buf regs; setjmp(regs);                 /* this thread's registers, on its stack */
+    bt_mutex_lock(&bt_gc.mu);
+    if (bt_gc.active) { bt_mutex_unlock(&bt_gc.mu); bt_gc_park(); return; }   /* another thread is collecting */
+    if (atomic_load(&bt_gc.inhibit)) { bt_mutex_unlock(&bt_gc.mu); bt_gc_later(); return; }
+    bt_gc.active = 1;
+    atomic_store_explicit(&bt_gc.req, 1, memory_order_release);
+    g->lo = bt_stack_here();
+    int64_t t0 = bt_clock_ns();
+    for (;;) {                                  /* wait for the other threads to stop */
+        int running = 0;
+        for (bt_gctx *c = bt_gc.ctxs; c; c = c->next) running += c != g && c->mutator && c->state == BT_RUNNING;
+        if (!running) break;
+        if (bt_clock_ns() - t0 > (forced ? 1000000000LL : 5000000LL)) {   /* one is busy without allocating */
+            if (bt_gc.log) fprintf(stderr, "gc: postponed, %d thread(s) didn't stop in time\n", running);
+            bt_gc.active = 0;
+            atomic_store(&bt_gc.req, 0);
+            bt_cond_broadcast(&bt_gc.cv);
+            bt_mutex_unlock(&bt_gc.mu);
+            bt_gc_later();
+            return;
+        }
+        bt_cond_timedwait_ms(&bt_gc.cv, &bt_gc.mu, 2);
+    }
+    bt_gc_run(g);
+    bt_gc.active = 0;
+    atomic_store(&bt_gc.req, 0);
+    bt_cond_broadcast(&bt_gc.cv);
+    bt_mutex_unlock(&bt_gc.mu);
+}
+/* heap_size(): bytes in blocks right now, garbage not yet collected included */
+static int64_t bt_gc_heap_size(void) {
+    bt_gctx *g = bt_gc_me();
+    return bt_gc.live + atomic_load(&bt_gc.since) + g->since - atomic_load(&bt_gc.freed);
+}
+
 /* ---------- string memory ----------
-   Strings are immutable and never freed individually, so they live in a per-thread bump-pointer
-   arena (allocation is a pointer increment). Big strings get their own buffer with spare capacity.
+   Strings are immutable, so they live in a per-thread bump-pointer arena (allocation is a pointer increment);
+   the collector frees a 1 MB arena chunk once no string in it is reachable. Big strings get their own buffer with spare capacity.
    Arena strings carry no NUL terminator (Bolt never needs one), so a string built right after another
    is adjacent to it in memory: `a + b` on adjacent strings is free, and appending to the most
    recently built string extends it in place. Together these make `s += x` O(len(x)). */
 #define BT_ARENA_CHUNK (1 << 20)
 #define BT_BIG (1 << 16)
-static _Thread_local char *bt_arena_p = NULL, *bt_arena_end = NULL;
-static _Thread_local char *bt_big_ptr = NULL;
-static _Thread_local size_t bt_big_used = 0, bt_big_cap = 0;
 static char *bt_salloc(size_t n) {
     if (n > BT_BIG) {
         size_t cap = n + n / 2;
-        char *p = bt_alloc(cap);
+        char *p = bt_gc_alloc(cap, 1);
         bt_big_ptr = p; bt_big_cap = cap; bt_big_used = n;
         return p;
     }
     if (__builtin_expect((size_t)(bt_arena_end - bt_arena_p) < n, 0)) {
-        bt_arena_p = bt_alloc(BT_ARENA_CHUNK); bt_arena_end = bt_arena_p + BT_ARENA_CHUNK;
+        bt_arena_p = bt_gc_alloc(BT_ARENA_CHUNK, 1); bt_arena_end = bt_arena_p + BT_ARENA_CHUNK;
     }
     char *r = bt_arena_p; bt_arena_p += n; return r;
 }
@@ -235,8 +686,6 @@ static inline char *bt_itoa(char *end, int64_t x) {
    bt_capping is set, output is appended to the string bt_capstr instead of going to stdout. */
 static bt_str bt_str_concat(bt_str a, bt_str b);
 static char *bt_salloc(size_t n);
-static _Thread_local int bt_capping;
-static _Thread_local bt_str bt_capstr;
 static void bt_cap_append(const char *p, size_t n) {   /* p may be a stack buffer: always copy */
     if (n == 0) return;
     if (bt_capstr.len == 0) {
@@ -325,6 +774,10 @@ static bt_str bt_substr(bt_str s, int64_t a, int64_t b, int line) {
     return (bt_str){s.ptr + a, b - a};
 }
 static bt_str bt_cstr(const char *c) { return (bt_str){c, (int64_t)strlen(c)}; }
+static bt_str bt_str_from(const char *b, size_t n) {   /* a collected copy of n bytes */
+    char *p = bt_salloc(n); memcpy(p, b, n);
+    return (bt_str){p, (int64_t)n};
+}
 static bt_str bt_str_dup_buf(const char *b, int n) {
     char *p = bt_salloc((size_t)n); memcpy(p, b, (size_t)n);
     return (bt_str){p, n};
@@ -432,29 +885,36 @@ static bt_str bt_pad(bt_str s, int64_t width, char align, char fill, bool zero) 
 /* ---------- io / os ---------- */
 static bool bt_eof_flag = false;
 static bt_str bt_read_line(void) {
+    char *line = NULL; size_t n = 0; int eof = 0;
 #if defined(_WIN32)
-    size_t cap = 256, n = 0; char *line = bt_alloc(cap);
-    for (;;) {
-        if (!fgets(line + n, (int)(cap - n), stdin)) break;
-        n += strlen(line + n);
-        if (n > 0 && line[n - 1] == '\n') break;
-        if (n + 1 >= cap) { cap *= 2; line = realloc(line, cap); if (!line) exit(102); }
-    }
-    if (n == 0 && (feof(stdin) || ferror(stdin))) { free(line); bt_eof_flag = true; return (bt_str){"", 0}; }
+    BT_BLOCKING({
+        size_t cap = 256; line = bt_alloc(cap);
+        for (;;) {
+            if (!fgets(line + n, (int)(cap - n), stdin)) break;
+            n += strlen(line + n);
+            if (n > 0 && line[n - 1] == '\n') break;
+            if (n + 1 >= cap) { cap *= 2; line = realloc(line, cap); if (!line) exit(102); }
+        }
+        eof = n == 0 && (feof(stdin) || ferror(stdin));
+    });
 #else
-    char *line = NULL; size_t cap = 0;
-    ssize_t r = getline(&line, &cap, stdin);
-    if (r < 0) { free(line); bt_eof_flag = true; return (bt_str){"", 0}; }
-    size_t n = (size_t)r;
+    BT_BLOCKING({
+        size_t cap = 0;
+        ssize_t r = getline(&line, &cap, stdin);
+        eof = r < 0; n = r < 0 ? 0 : (size_t)r;
+    });
 #endif
-    while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r')) line[--n] = 0;
-    return (bt_str){line, (int64_t)n};
+    if (eof) { free(line); bt_eof_flag = true; return (bt_str){"", 0}; }
+    while (n > 0 && (line[n-1] == '\n' || line[n-1] == '\r')) n--;
+    bt_str s = bt_str_from(line, n);
+    free(line);
+    return s;
 }
 static bt_str bt_read_file(bt_str path, int line) {
     char *c = bt_tmp_cstr(path); FILE *f = fopen(c, "rb"); free(c);
     if (!f) bt_panic_at("read_file: cannot open file", line);
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    char *p = bt_alloc((size_t)n + 1);
+    char *p = bt_gc_alloc((size_t)n + 1, 1);
     size_t got = fread(p, 1, (size_t)n, f); fclose(f); p[got] = 0;
     return (bt_str){p, (int64_t)got};
 }
@@ -462,17 +922,6 @@ static void bt_write_file(bt_str path, bt_str data, int line) {
     char *c = bt_tmp_cstr(path); FILE *f = fopen(c, "wb"); free(c);
     if (!f) bt_panic_at("write_file: cannot open file", line);
     fwrite(data.ptr, 1, (size_t)data.len, f); fclose(f);
-}
-static int64_t bt_clock_ns(void) {
-#if defined(_WIN32)
-    static LARGE_INTEGER f; LARGE_INTEGER c;
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&c);
-    return (int64_t)((double)c.QuadPart * (1e9 / (double)f.QuadPart));
-#else
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-#endif
 }
 static int64_t bt_time_unix(void) { return (int64_t)time(NULL); }
 static bt_str bt_os_name(void) {
@@ -489,10 +938,10 @@ static bt_str bt_os_name(void) {
 static void bt_sleep_ms(int64_t ms) {
     if (ms <= 0) return;
 #if defined(_WIN32)
-    Sleep((DWORD)ms);
+    BT_BLOCKING(Sleep((DWORD)ms));
 #else
     struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
-    while (nanosleep(&ts, &ts) != 0) {}
+    BT_BLOCKING(while (nanosleep(&ts, &ts) != 0) {});
 #endif
 }
 static bt_str bt_getenv(bt_str name) {
@@ -517,31 +966,43 @@ static int bt_exit_code(int st) {
 /* shell(cmd): run a command through the system shell (sh, or cmd.exe on Windows); returns its exit code. */
 static int64_t bt_shell(bt_str cmd) {
     char *c = bt_tmp_cstr(cmd); fflush(stdout); fflush(stderr);
-    int st = system(c); free(c);
+    int st;
+    BT_BLOCKING(st = system(c));
+    free(c);
     return st < 0 ? -1 : bt_exit_code(st);
 }
 /* shell_output(cmd): run a command and return what it printed to standard output. */
 static bt_str bt_shell_output(bt_str cmd) {
     char *c = bt_tmp_cstr(cmd); fflush(stdout);
-    FILE *f = popen(c, "r"); free(c);
+    FILE *f;
+    BT_BLOCKING(f = popen(c, "r"));
+    free(c);
     if (!f) return (bt_str){"", 0};
     size_t cap = 4096, n = 0; char *p = bt_alloc(cap); size_t r;
-    while ((r = fread(p + n, 1, cap - n, f)) > 0) {
-        n += r;
-        if (n == cap) { cap *= 2; p = realloc(p, cap); if (!p) exit(102); }
-    }
-    pclose(f);
-    return (bt_str){p, (int64_t)n};
+    BT_BLOCKING({
+        while ((r = fread(p + n, 1, cap - n, f)) > 0) {
+            n += r;
+            if (n == cap) { cap *= 2; p = realloc(p, cap); if (!p) exit(102); }
+        }
+        pclose(f);
+    });
+    bt_str s = bt_str_from(p, n);
+    free(p);
+    return s;
 }
 
 /* ---------- networking: TCP, TLS and WebSockets ----------
    Every connection is an i64 handle: the socket's number. Sockets that need more than a plain fd (TLS, or a
    WebSocket's framing state) also get an entry in a small table, keyed by that number, so tcp_send / tcp_recv /
    tcp_close work on plain and encrypted connections alike. -1 means failure. */
+static bt_mutex_t bt_once_mu = BT_MUTEX_INIT;
 static void bt_net_init(void) {
-    static int done;
-    if (done) return;
-    done = 1;
+    static _Atomic int done;
+    if (atomic_load(&done)) return;
+    bt_mutex_lock(&bt_once_mu);
+    if (atomic_load(&done)) { bt_mutex_unlock(&bt_once_mu); return; }
+    atomic_store(&done, 1);
+    bt_mutex_unlock(&bt_once_mu);
 #if defined(_WIN32)
     WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
 #else
@@ -624,10 +1085,17 @@ static void bt_ssl_win_roots(bt_lib_t ssl_lib, void *ctx) {
 }
 #endif
 
-static int bt_ssl_load(void) {
-    static int tried;
-    if (tried) return bt_ssl.ok;
-    tried = 1;
+static int bt_ssl_load_now(void);
+static int bt_ssl_load(void) {             /* once, even with several threads asking at the same time */
+    static _Atomic int state;              /* 0 not tried, 1 loaded, 2 failed */
+    int st = atomic_load(&state);
+    if (st) return st == 1;
+    bt_mutex_lock(&bt_once_mu);
+    if (!(st = atomic_load(&state))) { st = bt_ssl_load_now() ? 1 : 2; atomic_store(&state, st); }
+    bt_mutex_unlock(&bt_once_mu);
+    return st == 1;
+}
+static int bt_ssl_load_now(void) {
     const char *env = getenv("BOLT_LIBSSL");
     const char *names[] = {
         env ? env : "",
@@ -731,54 +1199,64 @@ typedef struct {
     char *rx; size_t rx_len, rx_cap;   /* bytes received but not yet returned (WebSockets) */
     char *msg; size_t msg_len, msg_cap; /* a fragmented message being put together */
 } bt_conn;
-static bt_conn *bt_conns;
-static int bt_nconns, bt_cap_conns;
+static bt_conn **bt_conns;              /* each entry is its own allocation, so pointers stay valid while other
+                                          threads open and close connections */
+static _Atomic int bt_nconns;
+static int bt_cap_conns;
 static bt_mutex_t bt_conns_mu = BT_MUTEX_INIT;
 
 static bt_conn *bt_conn_find(int64_t fd) {
-    if (!bt_nconns) return NULL;
+    if (!atomic_load_explicit(&bt_nconns, memory_order_acquire)) return NULL;
     bt_mutex_lock(&bt_conns_mu);
     bt_conn *r = NULL;
-    for (int i = 0; i < bt_nconns; i++) if (bt_conns[i].fd == fd) { r = &bt_conns[i]; break; }
+    for (int i = 0; i < bt_nconns; i++) if (bt_conns[i]->fd == fd) { r = bt_conns[i]; break; }
     bt_mutex_unlock(&bt_conns_mu);
     return r;
 }
 static bt_conn *bt_conn_add(int64_t fd) {
+    bt_conn *c = calloc(1, sizeof *c);
+    if (!c) exit(102);
+    c->fd = fd;
     bt_mutex_lock(&bt_conns_mu);
     if (bt_nconns == bt_cap_conns) {
         bt_cap_conns = bt_cap_conns ? bt_cap_conns * 2 : 16;
         bt_conns = realloc(bt_conns, (size_t)bt_cap_conns * sizeof *bt_conns);
         if (!bt_conns) exit(102);
     }
-    bt_conn *c = &bt_conns[bt_nconns++];
-    memset(c, 0, sizeof *c);
-    c->fd = fd;
+    bt_conns[bt_nconns] = c;
+    atomic_fetch_add_explicit(&bt_nconns, 1, memory_order_release);
     bt_mutex_unlock(&bt_conns_mu);
     return c;
 }
 static void bt_conn_remove(int64_t fd) {
+    bt_conn *c = NULL;
     bt_mutex_lock(&bt_conns_mu);
     for (int i = 0; i < bt_nconns; i++)
-        if (bt_conns[i].fd == fd) {
-            bt_conn *c = &bt_conns[i];
-            if (c->ssl) { bt_ssl.shutdown(c->ssl); bt_ssl.free_ssl(c->ssl); }
-            free(c->rx); free(c->msg);
-            bt_conns[i] = bt_conns[--bt_nconns];
+        if (bt_conns[i]->fd == fd) {
+            c = bt_conns[i];
+            bt_conns[i] = bt_conns[bt_nconns - 1];
+            atomic_fetch_sub_explicit(&bt_nconns, 1, memory_order_release);
             break;
         }
     bt_mutex_unlock(&bt_conns_mu);
+    if (!c) return;
+    if (c->ssl) { bt_ssl.shutdown(c->ssl); bt_ssl.free_ssl(c->ssl); }
+    free(c->rx); free(c->msg); free(c);
 }
 
 /* raw reads and writes, through TLS when the connection has it */
 static int bt_raw_recv(int64_t fd, bt_conn *c, char *p, int n) {
-    if (c && c->ssl) return bt_ssl.read(c->ssl, p, n);
-    return (int)recv((bt_sock_t)fd, p, n, 0);
+    int r;
+    if (c && c->ssl) BT_BLOCKING(r = bt_ssl.read(c->ssl, p, n));
+    else BT_BLOCKING(r = (int)recv((bt_sock_t)fd, p, n, 0));
+    return r;
 }
 static int64_t bt_raw_send(int64_t fd, bt_conn *c, const char *p, int64_t n) {
     int64_t sent = 0;
     while (sent < n) {
         int chunk = (int)(n - sent > (1 << 30) ? (1 << 30) : n - sent);
-        int r = c && c->ssl ? bt_ssl.write(c->ssl, p + sent, chunk) : (int)send((bt_sock_t)fd, p + sent, chunk, 0);
+        int r;
+        BT_BLOCKING(r = c && c->ssl ? bt_ssl.write(c->ssl, p + sent, chunk) : (int)send((bt_sock_t)fd, p + sent, chunk, 0));
         if (r <= 0) return sent ? sent : -1;
         sent += r;
     }
@@ -790,12 +1268,13 @@ static int bt_wait_readable(int64_t fd, bt_conn *c, int64_t timeout_ms) {
     if (c && c->ws && c->rx_len > 0) return 1;
 #if defined(_WIN32)
     WSAPOLLFD p = { (SOCKET)fd, POLLRDNORM, 0 };
-    int r = WSAPoll(&p, 1, timeout_ms < 0 ? -1 : (int)(timeout_ms > 2000000000 ? 2000000000 : timeout_ms));
+    int r;
+    BT_BLOCKING(r = WSAPoll(&p, 1, timeout_ms < 0 ? -1 : (int)(timeout_ms > 2000000000 ? 2000000000 : timeout_ms)));
 #else
     struct pollfd p = { (int)fd, POLLIN, 0 };
     int r;
-    do r = poll(&p, 1, timeout_ms < 0 ? -1 : (int)(timeout_ms > 2000000000 ? 2000000000 : timeout_ms));
-    while (r < 0 && errno == EINTR);
+    BT_BLOCKING(do r = poll(&p, 1, timeout_ms < 0 ? -1 : (int)(timeout_ms > 2000000000 ? 2000000000 : timeout_ms));
+                while (r < 0 && errno == EINTR));
 #endif
     return r > 0;
 }
@@ -805,15 +1284,17 @@ static int64_t bt_tcp_connect(bt_str host, int64_t port) {
     char *h = bt_tmp_cstr(host), ps[16]; snprintf(ps, sizeof ps, "%d", (int)port);
     struct addrinfo hints, *res = NULL, *a;
     memset(&hints, 0, sizeof hints); hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
-    int rc = getaddrinfo(h, ps, &hints, &res); free(h);
+    int rc;
+    BT_BLOCKING(rc = getaddrinfo(h, ps, &hints, &res));
+    free(h);
     if (rc != 0) return -1;
     bt_sock_t s = BT_BAD_SOCK;
-    for (a = res; a; a = a->ai_next) {
+    BT_BLOCKING(for (a = res; a; a = a->ai_next) {
         s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s == BT_BAD_SOCK) continue;
         if (connect(s, a->ai_addr, (int)a->ai_addrlen) == 0) break;
         bt_sock_close(s); s = BT_BAD_SOCK;
-    }
+    });
     freeaddrinfo(res);
     if (s == BT_BAD_SOCK) return -1;
     int one = 1; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
@@ -830,7 +1311,8 @@ static int64_t bt_tcp_listen(int64_t port) {
     return (int64_t)s;
 }
 static int64_t bt_tcp_accept(int64_t server) {
-    bt_sock_t c = accept((bt_sock_t)server, NULL, NULL);
+    bt_sock_t c;
+    BT_BLOCKING(c = accept((bt_sock_t)server, NULL, NULL));
     if (c == BT_BAD_SOCK) return -1;
     int one = 1; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
     return (int64_t)c;
@@ -841,10 +1323,12 @@ static int64_t bt_tcp_send(int64_t sock, bt_str data) {
 static bt_str bt_tcp_recv(int64_t sock, int64_t max) {
     if (max <= 0) max = 65536;
     if (max > (1 << 30)) max = 1 << 30;
-    char *p = bt_alloc((size_t)max);
+    char small[16384];
+    char *p = max <= (int64_t)sizeof small ? small : bt_alloc((size_t)max);
     int r = bt_raw_recv(sock, bt_conn_find(sock), p, (int)max);
-    if (r <= 0) { free(p); return (bt_str){"", 0}; }
-    return (bt_str){p, r};
+    bt_str s = r > 0 ? bt_str_from(p, (size_t)r) : (bt_str){"", 0};
+    if (p != small) free(p);
+    return s;
 }
 static bool bt_tcp_wait(int64_t sock, int64_t timeout_ms) { return bt_wait_readable(sock, bt_conn_find(sock), timeout_ms) != 0; }
 static void bt_ws_close(int64_t ws);
@@ -866,7 +1350,9 @@ static int64_t bt_tls_open(const char *host, int64_t port) {
     bt_ssl.set_fd(ssl, (int)fd);
     bt_ssl.ctrl(ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */, 0 /* name type: host_name */, (void *)host);
     bt_ssl.set1_host(ssl, host);
-    if (bt_ssl.connect(ssl) != 1) {
+    int ok;
+    BT_BLOCKING(ok = bt_ssl.connect(ssl));
+    if (ok != 1) {
         long v = bt_ssl.verify_result ? bt_ssl.verify_result(ssl) : 0;
         if (v) fprintf(stderr, "tls: the certificate of %s could not be verified (error %ld)%s\n", host, v,
                        v == 20 ? "; set SSL_CERT_FILE to a CA bundle" : "");
@@ -933,7 +1419,7 @@ static void bt_ws_accept_key(const char *key, size_t klen, char out[32]) {
     bt_base64(d, 20, out);
 }
 static uint64_t bt_ws_rand(void) {           /* frame masks and handshake keys; masking needn't be secret */
-    static uint64_t s;
+    static _Thread_local uint64_t s;
     if (!s) s = (uint64_t)bt_clock_ns() ^ (uint64_t)(uintptr_t)&s ^ 0x9E3779B97F4A7C15ULL;
     s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
     return s * 0x2545F4914F6CDD1DULL;
@@ -1005,9 +1491,7 @@ static bt_str bt_ws_recv(int64_t fd, int64_t timeout_ms) {
                 if (op != 0) c->msg_len = 0;
                 bt_ws_append(&c->msg, &c->msg_len, &c->msg_cap, p, n);
                 if (fin) {
-                    char *m = bt_alloc(c->msg_len + 1);
-                    memcpy(m, c->msg, c->msg_len); m[c->msg_len] = 0;
-                    result = (bt_str){m, (int64_t)c->msg_len};
+                    result = bt_str_from(c->msg, c->msg_len);
                     c->msg_len = 0;
                 }
             }
@@ -1195,8 +1679,7 @@ static inline void bt_ctrl_set(uint8_t *c, int64_t cap, uint64_t i, uint8_t v) {
     c[i] = v; if (i < 8) c[cap + (int64_t)i] = v;
 }
 static inline uint8_t *bt_ctrl_new(int64_t cap) {
-    uint8_t *c = (uint8_t *)malloc((size_t)cap + 8);
-    if (!c) { fprintf(stderr, "out of memory\n"); exit(102); }
+    uint8_t *c = (uint8_t *)bt_gc_alloc((size_t)cap + 8, 1);
     memset(c, BT_CEMPTY, (size_t)cap + 8); return c;
 }
 static inline uint64_t bt_ctrl_free_slot(const uint8_t *c, int64_t cap, uint64_t h) {
@@ -1262,7 +1745,10 @@ static void *bt_worker(void *arg) {
 static DWORD WINAPI bt_worker_win(LPVOID arg) { bt_worker(arg); return 0; }
 #endif
 static int bt_par_threads(void) {
-    if (bt_pool.nthreads) return bt_pool.nthreads;
+    static bt_mutex_t mu = BT_MUTEX_INIT;
+    if (atomic_load_explicit((_Atomic int *)&bt_pool.nthreads, memory_order_acquire)) return bt_pool.nthreads;
+    bt_mutex_lock(&mu);
+    if (bt_pool.nthreads) { bt_mutex_unlock(&mu); return bt_pool.nthreads; }
     long n = 0;
     const char *e = getenv("BOLT_THREADS");
     if (e && *e) n = atol(e);
@@ -1286,15 +1772,23 @@ static int bt_par_threads(void) {
         pthread_detach(th);
 #endif
     }
-    bt_pool.nthreads = (int)n;
-    return bt_pool.nthreads;
+    atomic_store_explicit((_Atomic int *)&bt_pool.nthreads, (int)n, memory_order_release);
+    bt_mutex_unlock(&mu);
+    return (int)n;
 }
+static _Atomic int bt_pool_busy;           /* a par for is using the pool (several threads may run par for) */
 /* Runs fn over [lo, hi) split into chunks across all threads; returns when every chunk is done. */
 static void bt_par_run_chunk(bt_par_body fn, void *ctx, int64_t lo, int64_t hi, int64_t chunk) {
     if (hi <= lo) return;
     if (bt_in_par || hi - lo == 1) { fn(ctx, lo, hi, bt_tid); return; }   /* nested: run inline */
     int T = bt_par_threads();
     if (T == 1) { fn(ctx, lo, hi, 0); return; }
+    int idle = 0;
+    if (!atomic_compare_exchange_strong(&bt_pool_busy, &idle, 1)) {   /* another thread's par for has the pool */
+        bt_in_par = 1; fn(ctx, lo, hi, bt_tid); bt_in_par = 0;
+        return;
+    }
+    bt_gc_par_begin();
     if (chunk <= 0) { chunk = (hi - lo) / ((int64_t)T * 8); if (chunk < 1) chunk = 1; }
     bt_pool.fn = fn; bt_pool.ctx = ctx; bt_pool.hi = hi; bt_pool.chunk = chunk;
     atomic_store_explicit(&bt_pool.next, lo, memory_order_relaxed);
@@ -1307,7 +1801,227 @@ static void bt_par_run_chunk(bt_par_body fn, void *ctx, int64_t lo, int64_t hi, 
     bt_par_work(0);
     bt_in_par = 0;
     while (atomic_load_explicit(&bt_pool.pending, memory_order_acquire) > 0) bt_cpu_relax();
+    bt_gc_par_end();
+    atomic_store(&bt_pool_busy, 0);
 }
 static inline void bt_par_run(bt_par_body fn, void *ctx, int64_t lo, int64_t hi) {
     bt_par_run_chunk(fn, ctx, lo, hi, 0);
+}
+
+/* ---------- threads: spawn, join, channels, mutexes ----------
+   `spawn f(x)` runs f on a new thread. The compiler makes a record per spawn site whose first member is a
+   bt_thread_s, followed by the arguments and the result; the record is a collected block, kept alive by the
+   thread while it runs and by any handle to it afterwards. */
+typedef struct bt_thread_s {
+    void (*run)(struct bt_thread_s *);
+    bt_gctx *ctx;
+    bt_mutex_t mu; bt_cond_t cv;
+    int done;
+    void *ret;                             /* where run() stores the result */
+} bt_thread_s;
+__attribute__((noinline)) static void bt_thread_main(bt_thread_s *t) {
+    bt_gctx *g = t->ctx;
+    bt_mutex_lock(&bt_gc.mu);
+    while (bt_gc.active) bt_cond_wait(&bt_gc.cv, &bt_gc.mu);
+    bt_gc_own(g);
+    g->hi = (char *)__builtin_frame_address(0) + 2 * sizeof(void *);
+    g->state = BT_RUNNING;
+    bt_mutex_unlock(&bt_gc.mu);
+    bt_rng = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)(uintptr_t)t * 0xD1B54A32D192ED03ULL) ^ (uint64_t)bt_clock_ns();
+    t->run(t);
+    bt_mutex_lock(&t->mu);
+    t->done = 1;
+    bt_cond_broadcast(&t->cv);
+    bt_mutex_unlock(&t->mu);
+    bt_mutex_lock(&bt_gc.mu);              /* from here on the thread touches nothing the collector owns */
+    g->state = BT_DEAD; g->arena_p = NULL; g->big_ptr = NULL; g->capstr = NULL; g->root = NULL;
+    atomic_fetch_sub_explicit(&bt_gc.nmut, 1, memory_order_acq_rel);
+    bt_cond_broadcast(&bt_gc.cv);
+    bt_mutex_unlock(&bt_gc.mu);
+}
+#if defined(_WIN32)
+static DWORD WINAPI bt_thread_entry(LPVOID p) { bt_thread_main(p); return 0; }
+#else
+static void *bt_thread_entry(void *p) { bt_thread_main(p); return NULL; }
+#endif
+static void bt_thread_start(bt_thread_s *t, void (*run)(bt_thread_s *), int line) {
+    t->run = run;
+    bt_mutex_init(&t->mu); bt_cond_init(&t->cv);
+    /* registered before it exists, as stopped with no stack yet, so a collection never waits for it or misses it */
+    atomic_fetch_add_explicit(&bt_gc.nmut, 1, memory_order_acq_rel);
+    t->ctx = bt_gc_ctx_add(1, BT_NATIVE, t);
+#if defined(_WIN32)
+    HANDLE th = CreateThread(NULL, 16 << 20, bt_thread_entry, t, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    int ok = th != NULL;
+    if (ok) CloseHandle(th);
+#else
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 16 << 20);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    int ok = pthread_create(&th, &at, bt_thread_entry, t) == 0;
+    pthread_attr_destroy(&at);
+#endif
+    if (!ok) bt_panic_at("spawn: the system refused to start another thread", line);
+}
+static void bt_thread_join(bt_thread_s *t, int line) {
+    if (!t) bt_panic_at("join: this thread was never started", line);
+    bt_mutex_lock(&t->mu);
+    int done = t->done;
+    bt_mutex_unlock(&t->mu);
+    if (done) return;
+    if (t->ctx == bt_me) bt_panic_at("join: a thread can't wait for itself", line);
+    BT_BLOCKING({
+        bt_mutex_lock(&t->mu);
+        while (!t->done) bt_cond_wait(&t->cv, &t->mu);
+        bt_mutex_unlock(&t->mu);
+    });
+}
+static bool bt_thread_done(bt_thread_s *t) {
+    if (!t) return false;
+    bt_mutex_lock(&t->mu);
+    int done = t->done;
+    bt_mutex_unlock(&t->mu);
+    return done;
+}
+
+/* A channel is a queue of values of one type, safe to use from any number of threads. cap > 0: send waits while
+   cap values are queued; cap <= 0: no limit. */
+typedef struct bt_chan_s {
+    bt_mutex_t mu; bt_cond_t cv;
+    char *buf;                             /* a ring of bufcap values */
+    int64_t esz, cap, bufcap, head, len;
+    int closed, atomic;
+} bt_chan_s;
+static bt_chan_s *bt_chan_new(int64_t esz, int64_t cap, int atomic) {
+    bt_chan_s *c = bt_gc_zalloc(sizeof *c, 0);
+    bt_mutex_init(&c->mu); bt_cond_init(&c->cv);
+    c->esz = esz; c->cap = cap > 0 ? cap : 0; c->atomic = atomic;
+    int64_t n = cap > 0 ? cap : 16;
+    char *b = bt_gc_zalloc((size_t)(n * esz), atomic);
+    c->buf = b; c->bufcap = n;
+    return c;
+}
+#define BT_CHAN_CHECK(c, what) if (!(c)) bt_panic_at(what ": the channel was never made (use channel())", line)
+static void bt_chan_send(bt_chan_s *c, const void *v, int line) {
+    BT_CHAN_CHECK(c, "send");
+    bt_mutex_lock(&c->mu);
+    for (;;) {
+        if (c->closed) { bt_mutex_unlock(&c->mu); bt_panic_at("send on a closed channel", line); }
+        if (c->len < c->bufcap) break;
+        if (c->cap > 0) {                  /* full: wait for a receiver */
+            bt_mutex_unlock(&c->mu);
+            BT_BLOCKING({
+                bt_mutex_lock(&c->mu);
+                while (!c->closed && c->len >= c->bufcap) bt_cond_wait(&c->cv, &c->mu);
+                bt_mutex_unlock(&c->mu);
+            });
+            bt_mutex_lock(&c->mu);
+            continue;
+        }
+        int64_t nc = c->bufcap * 2;         /* no limit: a bigger ring, allocated without holding the lock */
+        bt_mutex_unlock(&c->mu);
+        char *nb = bt_gc_zalloc((size_t)(nc * c->esz), c->atomic);
+        bt_mutex_lock(&c->mu);
+        if (c->len == c->bufcap && c->bufcap < nc) {
+            for (int64_t i = 0; i < c->len; i++)
+                memcpy(nb + i * c->esz, c->buf + ((c->head + i) % c->bufcap) * c->esz, (size_t)c->esz);
+            c->buf = nb; c->head = 0; c->bufcap = nc;
+        }
+    }
+    memcpy(c->buf + ((c->head + c->len) % c->bufcap) * c->esz, v, (size_t)c->esz);
+    c->len++;
+    bt_cond_broadcast(&c->cv);
+    bt_mutex_unlock(&c->mu);
+}
+/* waits for a value; 0 once the channel is closed and empty */
+static int bt_chan_recv(bt_chan_s *c, void *out, int line) {
+    BT_CHAN_CHECK(c, "recv");
+    bt_mutex_lock(&c->mu);
+    while (c->len == 0 && !c->closed) {
+        bt_mutex_unlock(&c->mu);
+        BT_BLOCKING({
+            bt_mutex_lock(&c->mu);
+            while (c->len == 0 && !c->closed) bt_cond_wait(&c->cv, &c->mu);
+            bt_mutex_unlock(&c->mu);
+        });
+        bt_mutex_lock(&c->mu);
+    }
+    if (c->len == 0) { bt_mutex_unlock(&c->mu); return 0; }
+    char *slot = c->buf + c->head * c->esz;
+    memcpy(out, slot, (size_t)c->esz);
+    memset(slot, 0, (size_t)c->esz);        /* the queue no longer keeps the value alive */
+    c->head = (c->head + 1) % c->bufcap; c->len--;
+    bt_cond_broadcast(&c->cv);
+    bt_mutex_unlock(&c->mu);
+    return 1;
+}
+/* ready(c, ms): true when a value is waiting (recv won't block); false after ms milliseconds, or when the channel
+   is closed and empty. ms < 0 waits as long as it takes. */
+static bool bt_chan_ready(bt_chan_s *c, int64_t ms, int line) {
+    BT_CHAN_CHECK(c, "ready");
+    int64_t deadline = ms < 0 ? -1 : bt_clock_ns() + ms * 1000000;
+    bool r;
+    BT_BLOCKING({
+        bt_mutex_lock(&c->mu);
+        while (c->len == 0 && !c->closed) {
+            if (deadline < 0) { bt_cond_wait(&c->cv, &c->mu); continue; }
+            int64_t left = deadline - bt_clock_ns();
+            if (left <= 0) break;
+            bt_cond_timedwait_ms(&c->cv, &c->mu, (left + 999999) / 1000000);
+        }
+        r = c->len > 0;
+        bt_mutex_unlock(&c->mu);
+    });
+    return r;
+}
+static void bt_chan_close(bt_chan_s *c, int line) {
+    BT_CHAN_CHECK(c, "close");
+    bt_mutex_lock(&c->mu);
+    c->closed = 1;
+    bt_cond_broadcast(&c->cv);
+    bt_mutex_unlock(&c->mu);
+}
+static int64_t bt_chan_len(bt_chan_s *c) {
+    if (!c) return 0;
+    bt_mutex_lock(&c->mu);
+    int64_t n = c->len;
+    bt_mutex_unlock(&c->mu);
+    return n;
+}
+
+/* mutex(): a lock to share data between threads */
+typedef struct bt_mtx_s { bt_mutex_t m; } bt_mtx_s;
+typedef bt_mtx_s *bt_mtx;
+static bt_mtx bt_mtx_new(void) { bt_mtx m = bt_gc_alloc(sizeof *m, 1); bt_mutex_init(&m->m); return m; }
+static void bt_mtx_lock(bt_mtx m, int line) {
+    if (!m) bt_panic_at("lock: the mutex was never made (use mutex())", line);
+    if (bt_mutex_trylock(&m->m)) return;
+    BT_BLOCKING(bt_mutex_lock(&m->m));
+}
+static void bt_mtx_unlock(bt_mtx m, int line) {
+    if (!m) bt_panic_at("unlock: the mutex was never made (use mutex())", line);
+    bt_mutex_unlock(&m->m);
+}
+
+/* println from several threads: one line at a time */
+static _Thread_local int bt_out_held;
+static inline void bt_out_lock(void) {
+    if (atomic_load_explicit(&bt_gc.nmut, memory_order_relaxed) > 1) {
+#if defined(_WIN32)
+        _lock_file(stdout);
+#else
+        flockfile(stdout);
+#endif
+        bt_out_held++;
+    }
+}
+static inline void bt_out_unlock(void) {
+    if (bt_out_held) {
+        bt_out_held--;
+#if defined(_WIN32)
+        _unlock_file(stdout);
+#else
+        funlockfile(stdout);
+#endif
+    }
 }

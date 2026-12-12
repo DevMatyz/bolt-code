@@ -157,6 +157,39 @@ fn main() {
 }
 ```
 
+For work that isn't a loop, `spawn` runs a function on a background thread and `join` waits for its result.
+Threads talk through typed channels; `for v in c` reads until the channel is closed. Memory is garbage
+collected, across all threads.
+
+```bolt
+fn count_primes(lo: i64, hi: i64) -> i64 {
+    var n = 0
+    for x in lo..hi {
+        var p = x > 1
+        var d = 2
+        while d * d <= x {
+            if x % d == 0 { p = false; break }
+            d += 1
+        }
+        if p { n += 1 }
+    }
+    return n
+}
+
+fn producer(c: chan[str]) {
+    for i in 0..3 { send(c, f"job {i}") }
+    close(c)
+}
+
+fn main() {
+    let t = spawn count_primes(0, 100_000)    // runs in the background
+    let jobs: chan[str] = channel()
+    spawn producer(jobs)
+    for j in jobs { println(j) }              // job 0, job 1, job 2
+    println(join(t))                          // 9592
+}
+```
+
 ## 9. Files, the system and the web
 
 ```bolt
