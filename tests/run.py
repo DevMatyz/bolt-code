@@ -71,6 +71,14 @@ def websocket_tests():
     return failed
 
 
+def show(got, want):
+    """The first lines where the output differs from what was expected, for the FAIL report."""
+    g, w = got.replace("\r\n", "\n").split("\n"), want.split("\n")
+    i = next((k for k in range(max(len(g), len(w))) if k >= len(g) or k >= len(w) or g[k] != w[k]), 0)
+    return (f"\n    line {i + 1}: expected {w[i] if i < len(w) else '(end)'!r}"
+            f"\n    got: {g[i:i + 4]!r} ({len(g)} lines)")
+
+
 def main():
     passed, failed = 0, []
     for src in sorted(glob.glob(os.path.join(HERE, "*.bt"))):
@@ -82,7 +90,7 @@ def main():
             if out.rstrip("\n") == want.rstrip("\n"):
                 passed += 1
             else:
-                failed.append(f"{name} {' '.join(mode)}".strip())
+                failed.append(f"{name} {' '.join(mode)}".strip() + show(out, want))
     # again with the garbage collector running every 20 KB of allocation, to catch anything it frees too early
     stress = {**os.environ, "BOLT_GC_STRESS": "1", "BOLT_GC_MIN": "20000"}
     for src in sorted(glob.glob(os.path.join(HERE, "*.bt"))):
@@ -93,7 +101,7 @@ def main():
         if (r.stdout + r.stderr).replace("\r\n", "\n").rstrip("\n") == want.rstrip("\n"):
             passed += 1
         else:
-            failed.append(f"{name} (collector stress test)")
+            failed.append(f"{name} (collector stress test)" + show(r.stdout + r.stderr, want))
     for src in sorted(glob.glob(os.path.join(HERE, "errors", "*.bt"))):
         rc, _ = bolt("check", src)
         if rc != 0:

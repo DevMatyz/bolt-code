@@ -4703,9 +4703,13 @@ static inline {et} bt_{m}_recv(bt_{m} c, int line) {{
             out.append(self.test_main())
             return "\n".join(out) + "\n"
         mr = self.funcs["main"][1]
-        call = "return (int)f_main();" if mr != "void" else "f_main(); return 0;"
-        out.append(f"int main(int argc, char **argv) {{ bt_gc_init(__builtin_frame_address(0)); bt_argc = argc; "
-                   f"bt_argv = argv; {call} }}")
+        # The program runs in a function main calls, never inlined or tail-called, so its whole frame lies below
+        # main's frame address: the top of the stack the collector scans. (main's own locals can sit above that
+        # address, on Win64 with clang for example.)
+        body = "return (int)f_main();" if mr != "void" else "f_main(); return 0;"
+        out.append(f"__attribute__((noinline)) static int bt_entry(void) {{ {body} }}")
+        out.append("int main(int argc, char **argv) { bt_gc_init(__builtin_frame_address(0)); bt_argc = argc; "
+                   "bt_argv = argv; volatile int r = bt_entry(); return r; }")
         return "\n".join(out) + "\n"
 
     def test_main(self):
@@ -4734,6 +4738,7 @@ static char *bt_slurp(FILE *f, size_t *len) {{
     }}
     return buf;
 }}
+__attribute__((noinline)) static void bt_test_call(void (*f)(void)) {{ f(); __asm__ volatile("" ::: "memory"); }}
 #if defined(_WIN32)
 static int bt_run_test(int idx, const char *name, void (*fn)(void)) {{
     (void)fn;
@@ -4765,7 +4770,7 @@ static int bt_run_test(int idx, const char *name, void (*fn)(void)) {{
     if (pid < 0) {{ perror("fork"); exit(2); }}
     if (pid == 0) {{
         close(fd[0]); dup2(fd[1], 1); dup2(fd[1], 2); close(fd[1]);
-        fn(); fflush(stdout); _exit(0);
+        bt_test_call(fn); fflush(stdout); _exit(0);
     }}
     close(fd[1]);
     FILE *f = fdopen(fd[0], "rb");
@@ -4789,7 +4794,7 @@ int main(int argc, char **argv) {{
     int n = {len(self.tests)}, run = 0, passed = 0;
 #if defined(_WIN32)
     const char *one = getenv("BOLT_TEST_ONE");
-    if (one && *one) {{ int i = atoi(one); if (i >= 0 && i < n) fns[i](); fflush(stdout); return 0; }}
+    if (one && *one) {{ int i = atoi(one); if (i >= 0 && i < n) bt_test_call(fns[i]); fflush(stdout); return 0; }}
 #endif
     for (int i = 0; i < n; i++) run += argc < 2 || strstr(names[i], argv[1]) != NULL;
     printf("running %d test%s\\n", run, run == 1 ? "" : "s");
